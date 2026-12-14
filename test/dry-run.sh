@@ -1,0 +1,667 @@
+#!/usr/bin/env bash
+# Checks bin/deploy without servers: config reading, the decoupled detection,
+# the tag rule and the values sent to the servers, all in dry-run mode.
+# Run: bash test/dry-run.sh
+
+set -euo pipefail
+
+# Nothing of the caller's run may leak in, such as GITHUB_* on GitHub Actions.
+unset GITHUB_ACTIONS GITHUB_REPOSITORY GITHUB_SHA GITHUB_REF_NAME GITHUB_REF_TYPE \
+  DEPLOY_CONFIG DEPLOY_STATE DEPLOY_SSH_KEY DEPLOY_GITHUB_TOKEN DEPLOY_COMPOSER_TOKEN \
+  DEPLOY_SLACK_TOKEN DEPLOY_DRY_RUN DEPLOY_ENVIRONMENT
+
+package_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+passed=0
+failed=0
+# Two real host keys: the check reads each key. The fixtures write AAAA and
+# BBBB.
+ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/key_a" && key_a=$(cut -d' ' -f2 "$work/key_a.pub")
+ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/key_b" && key_b=$(cut -d' ' -f2 "$work/key_b.pub")
+
+# A project folder with deploy.yml from the given text, a theme folder and
+# the files a decoupled project and links need.
+project() {
+  local dir="$work/$1"
+  mkdir -p "$dir/web/themes/custom/x" "$dir/conf"
+  echo '{"scripts": {"live": "x", "build": "x"}}' >"$dir/web/themes/custom/x/package.json"
+  echo '{}' >"$dir/web/themes/custom/x/package-lock.json"
+  local text=${2//ssh-ed25519 AAAA/ssh-ed25519 $key_a}
+  printf '%s\n' "${text//ssh-ed25519 BBBB/ssh-ed25519 $key_b}" >"$dir/deploy.yml"
+  echo '{"name": "example/site"}' >"$dir/composer.json"
+  echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/conf/routing.htaccess"
+  echo 'max_input_vars = 4000' >"$dir/conf/php.ini"
+  if grep -q '^decoupled: true' <<<"$2"; then
+    mkdir -p "$dir/nextjs"
+    echo '{"scripts": {"build": "next build"}}' >"$dir/nextjs/package.json"
+    echo '{}' >"$dir/nextjs/package-lock.json"
+  fi
+  echo "$dir"
+}
+
+# Runs bin/deploy in a project. $1 dir, $2 environment, $3 ref type, $4 ref.
+run() {
+  (cd "$1" && GITHUB_ACTIONS= DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=$2 GITHUB_REPOSITORY=example/site \
+    GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_TYPE=$3 GITHUB_REF_NAME=$4 \
+    DEPLOY_SLACK_TOKEN=xoxb-test DEPLOY_GITHUB_TOKEN=ghs_test DEPLOY_COMPOSER_TOKEN=ghs_packages \
+    bash "$package_dir/bin/deploy" 2>&1) || true
+}
+
+expect() {
+  local name=$1 output=$2 pattern=$3
+  if grep -qE -- "$pattern" <<<"$output"; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    echo "FAIL: $name: no line matches: $pattern"
+    echo "$output" | sed 's/^/  | /'
+  fi
+}
+
+expect_not() {
+  local name=$1 output=$2 pattern=$3
+  if grep -qE -- "$pattern" <<<"$output"; then
+    failed=$((failed + 1))
+    echo "FAIL: $name: a line matches: $pattern"
+    echo "$output" | sed 's/^/  | /'
+  else
+    passed=$((passed + 1))
+  fi
+}
+
+plain=$(project plain '
+slack: { channel: C1, notify: [integration, production] }
+theme: web/themes/custom/x
+commands: ["drush theme:dev off", "echo done"]
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    maintenance: true
+    drupal:
+      - { host: h, user: one-stage, path: web, url: "https://one.example" }
+      - { host: h, user: two-stage, path: web }
+  production:
+    drupal:
+      - { host: h, user: one-live }')
+
+out=$(run "$plain" stage branch main)
+expect "plain: not decoupled" "$out" '^Decoupled: no\.$'
+expect "plain: both websites" "$out" '== one-stage@h: drupal'
+expect "plain: second website" "$out" '== two-stage@h: drupal'
+expect "plain: maintenance set" "$out" '^export DEPLOY_MAINTENANCE=1$'
+expect "plain: one dump outside production" "$out" '^export DEPLOY_DUMPS_KEEP=1$'
+expect "plain: no dev packages" "$out" '^export DEPLOY_COMPOSER_DEV=0$'
+expect "plain: theme" "$out" '^export DEPLOY_THEME=web/themes/custom/x$'
+expect "plain: commands" "$out" "DEPLOY_COMMANDS=\\$'drush theme:dev off\\\\necho done'"
+expect "plain: token not exported" "$out" '^DEPLOY_GITHUB_TOKEN: set, not exported$'
+expect_not "plain: token value" "$out" 'ghs_test'
+expect_not "plain: no exported token" "$out" 'export DEPLOY_GITHUB_TOKEN'
+expect "plain: url checked" "$out" 'Would check https://one.example\.'
+expect_not "plain: no Slack for stage" "$out" 'Would post to Slack'
+
+out=$(run "$plain" production tag v1.2.3)
+expect "production: maintenance by default" "$out" '^export DEPLOY_MAINTENANCE=1$'
+expect "production: two dumps" "$out" '^export DEPLOY_DUMPS_KEEP=2$'
+expect "production: default path" "$out" '^export DEPLOY_PATH=web$'
+expect "production: Slack" "$out" 'Would post to Slack channel C1: :white_check_mark: \*SUCCESS:\* Release production of example/site, v1\.2\.3 \(0123456\)'
+
+out=$(run "$plain" production branch main)
+expect "production refuses a branch" "$out" 'production takes a stable tag'
+out=$(run "$plain" production tag v1.2.3-rc.1)
+expect "production refuses a pre-release" "$out" 'production takes a stable tag'
+expect "a refused release reports to Slack" "$out" 'Would post to Slack channel C1: :x: \*FAILURE:\*'
+expect "the reason goes to Slack" "$out" '^production takes a stable tag such as v1\.2\.3, not tag v1\.2\.3-rc\.1\.$'
+out=$(run "$plain" integration tag v1.2.3-rc.1)
+expect "integration missing in config" "$out" 'has no environment "integration"'
+out=$(run "$plain" stage-two branch main)
+expect "unknown environment" "$out" 'has no environment "stage-two"'
+
+decoupled=$(project decoupled '
+slack: { channel: C2 }
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  integration:
+    drupal:
+      - { host: h, user: site-int, path: project, webroot: www, links: { cnf/php.ini: conf/php.ini } }
+    app:
+      - { host: h, user: site-int-node, port: 40001, entry: app.js, restart: "sudo service nodejs-x restart" }')
+mkdir -p "$decoupled/nextjs"
+echo '{"scripts": {"build": "next build"}}' >"$decoupled/nextjs/package.json"
+echo '{}' >"$decoupled/nextjs/package-lock.json"
+echo '{"packages": [{"name": "helga-agentur/turbo-next"}]}' >"$decoupled/composer.lock"
+
+out=$(run "$decoupled" integration tag v0.1.0-beta.2)
+expect "decoupled: found" "$out" '^Decoupled: yes, app in nextjs/\.$'
+expect "decoupled: Drupal first" "$out" '== site-int@h: drupal'
+expect "decoupled: app website" "$out" '== site-int-node@h: app'
+expect "decoupled: port to Drupal" "$out" '^export DEPLOY_APP_PORT=40001$'
+expect "decoupled: links" "$out" "DEPLOY_LINKS=\\$'cnf/php.ini\\\\tconf/php.ini'"
+expect "decoupled: restart" "$out" "^export DEPLOY_APP_RESTART=sudo\\\\ service\\\\ nodejs-x\\\\ restart$"
+expect "decoupled: app path default" "$out" '^export DEPLOY_PATH=app$'
+expect "decoupled: releases kept" "$out" '^export DEPLOY_RELEASES_KEEP=3$'
+expect "integration: Slack by default" "$out" 'Would post to Slack channel C2'
+
+sed -i.bak 's/^slack:.*$/decoupled: false/' "$decoupled/deploy.yml"
+out=$(run "$decoupled" integration tag v0.1.0)
+expect "decoupled: switched off in config" "$out" '^Decoupled: no\.$'
+expect_not "decoupled off: no app release" "$out" ': app$'
+
+rm "$decoupled/composer.lock"
+sed -i.bak 's/^decoupled: false$/decoupled: auto/' "$decoupled/deploy.yml"
+out=$(run "$decoupled" integration tag v0.1.0)
+expect "auto: app websites without the framework in composer.lock are refused" "$out" 'integration in deploy.yml lists app websites, but the project does not look decoupled'
+
+missing_app=$(project missing-app '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  stage:
+    drupal: [ { host: h, user: s } ]')
+out=$(run "$missing_app" stage branch main)
+expect "decoupled without app website" "$out" 'lists no app website'
+
+bad=$(project bad-flag '
+known_hosts: ["h ssh-ed25519 AAAA"]
+maintenance: ture
+environments:
+  production:
+    drupal: [ { host: h, user: s } ]')
+out=$(run "$bad" production tag v1.0.0)
+expect "a wrong boolean stops the release" "$out" 'maintenance in deploy.yml must be true or false'
+expect_not "a wrong boolean sends nothing" "$out" '== s@h'
+
+sed -i.bak 's/^maintenance: ture$/decoupled: maybe/' "$bad/deploy.yml"
+out=$(run "$bad" production tag v1.0.0)
+expect "a wrong decoupled value is named" "$out" 'decoupled in deploy.yml must be auto, true or false, not "maybe"'
+
+rm "$bad/deploy.yml"
+out=$(run "$bad" production tag v1.0.0)
+expect "a missing deploy.yml is named" "$out" 'deploy.yml is missing in'
+
+custom=$(project custom-env '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  live:
+    tags: stable
+    drupal: [ { host: h, user: s } ]
+  preview:
+    drupal: [ { host: h, user: "-oProxyCommand=x" } ]')
+out=$(run "$custom" live branch main)
+expect "a custom environment with the stable rule" "$out" 'live takes a stable tag'
+out=$(run "$custom" live tag v2.0.0)
+expect "a custom environment takes its tag" "$out" '== s@h: drupal'
+out=$(run "$custom" preview branch main)
+expect "a user that looks like an option is refused" "$out" 'has no valid host or user'
+
+port=$(project bad-port '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  stage:
+    drupal: [ { host: h, user: s } ]
+    app: [ { host: h, user: n, port: "40001; rm", restart: x } ]')
+out=$(run "$port" stage branch main)
+expect "a port that is no number is refused" "$out" 'needs a port from 1 to 65535'
+
+anchors=$(project anchors '
+known_hosts: ["h ssh-ed25519 AAAA"]
+x-site: &site { host: h, path: web }
+environments:
+  stage:
+    drupal: [ { <<: *site, user: s } ]')
+out=$(run "$anchors" stage branch main)
+expect "YAML anchors work" "$out" '== s@h: drupal'
+
+# bin/notify on its own, as the action's last step runs it.
+notify() {
+  (cd "$plain" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=$1 GITHUB_REPOSITORY=example/site \
+    GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v1.2.3 \
+    GITHUB_RUN_ID=42 DEPLOY_SLACK_TOKEN=xoxb-test DEPLOY_OUTCOME=$2 DEPLOY_TOKEN_OUTCOME=${3:-} \
+    DEPLOY_STATE=${4:-} bash "$package_dir/bin/notify" 2>&1) || true
+}
+out=$(notify production cancelled)
+expect "notify: cancel" "$out" ':warning: \*CANCELLED:\* Release production of example/site, v1\.2\.3'
+expect "notify: links" "$out" 'actions/runs/42\|Run log> · <https://github.com/example/site/releases/tag/v1\.2\.3\|Release notes>'
+out=$(notify production skipped failure)
+expect "notify: token step failed" "$out" 'The GitHub token could not be created'
+printf 'failed_at=%q\nreason=%q\n' 'one-live@h, step "Composer install"' 'Your requirements could not be resolved.' >"$work/state"
+out=$(notify production failure "" "$work/state")
+expect "notify: failed step" "$out" '^At one-live@h, step "Composer install"\.$'
+expect "notify: error text" "$out" '^Your requirements could not be resolved\.$'
+out=$(notify stage failure)
+expect_not "notify: stage is not listed" "$out" 'Would post'
+
+# Every website is checked before the first one is released.
+late=$(project late-errors '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  stage:
+    drupal: [ { host: h, user: one }, { host: "bad host", user: two } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]
+  integration:
+    drupal: [ { host: h, user: one } ]
+    app: [ { host: h, user: n, port: 40001 } ]
+  production:
+    drupal: "h"')
+out=$(run "$late" stage branch main)
+expect "a bad second host stops before the first website" "$out" 'has no valid host or user'
+expect_not "a bad second host releases nothing" "$out" '^== '
+out=$(run "$late" integration tag v1.0.0-rc.1)
+expect "an app without restart stops before Drupal" "$out" 'has no restart command'
+expect_not "an app without restart releases nothing" "$out" '^== '
+out=$(run "$late" production tag v1.0.0)
+expect "drupal that is no list is refused" "$out" 'drupal of production in deploy.yml must be a list of websites'
+expect_not "drupal that is no list never succeeds" "$out" '^Released'
+
+ports=$(project app-ports '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: a1, port: 40001, restart: x }, { host: h, user: a2, port: 40002, restart: x } ]')
+out=$(run "$ports" stage branch main)
+expect "each app website gets its own port" "$out" '^export DEPLOY_APP_PORT=40002$'
+
+slackbad=$(project slack-bad '
+known_hosts: ["h ssh-ed25519 AAAA"]
+slack: C1
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+out=$(run "$slackbad" stage branch main)
+expect "a wrong slack section is named" "$out" 'slack in deploy.yml needs a channel ID'
+
+printf 'failed_at=%q\nreason=%q\n' 'one-live@h' 'drupal/core <10.3 & <!here>' >"$work/state"
+out=$(notify production failure "" "$work/state")
+expect "notify: markup escaped" "$out" '^drupal/core &lt;10\.3 &amp; &lt;!here&gt;$'
+out=$(notify production skipped cancelled)
+expect "notify: cancelled token step" "$out" ':warning: \*CANCELLED:\*'
+
+# Types and values are checked before anything connects.
+types=$(project types '
+known_hosts: ["h ssh-ed25519 AAAA"]
+theme: web/themes/custom/x
+environments:
+  map-command:
+    commands:
+      - curl -H "Authorization: x" https://example.com
+    drupal: [ { host: h, user: d } ]
+  theme-false:
+    theme: false
+    drupal: [ { host: h, user: d } ]
+  theme-empty:
+    theme: ~
+    drupal: [ { host: h, user: d } ]
+  absolute-path:
+    drupal: [ { host: h, user: d, path: /home/d/web } ]
+  missing-link:
+    drupal: [ { host: h, user: d, links: { cnf/php.ini: conf/missing.ini } } ]
+  unknown-host:
+    drupal: [ { host: other.example.com, user: d } ]
+  bad-url:
+    drupal: [ { host: h, user: d, url: example.com } ]')
+out=$(run "$types" map-command branch main)
+expect "a command that YAML reads as a map is refused" "$out" 'commands in deploy.yml must be a command or a list of one-line commands'
+out=$(run "$types" theme-false branch main)
+expect "theme: false is refused" "$out" 'theme in deploy.yml must be a folder of the project'
+out=$(run "$types" theme-empty branch main)
+expect "an empty value in the environment overrides the top" "$out" "^export DEPLOY_THEME=''$"
+out=$(run "$types" absolute-path branch main)
+expect "an absolute path is refused" "$out" 'path of d@h in deploy.yml must be a path in the home'
+out=$(run "$types" missing-link branch main)
+expect "a link to a missing file is refused" "$out" 'conf/missing.ini is not in the commit'
+out=$(run "$types" unknown-host branch main)
+expect "a host without a key is refused in a dry run too" "$out" 'known_hosts in deploy.yml has no valid key of other.example.com'
+out=$(run "$types" bad-url branch main)
+expect "a url without scheme is refused" "$out" 'url of d@h in deploy.yml must start with https://'
+
+nofolder=$(project no-theme '
+known_hosts: ["h ssh-ed25519 AAAA"]
+theme: web/themes/custom/missing
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+out=$(run "$nofolder" stage branch main)
+expect "a missing theme folder is refused" "$out" 'the folder web/themes/custom/missing is not in the commit'
+
+block=$(project known-hosts-block '
+known_hosts: |
+  h ssh-ed25519 AAAA
+  h2 ssh-ed25519 BBBB
+environments:
+  stage:
+    drupal: [ { host: h2, user: d } ]
+  listed:
+    drupal: [ { host: h, user: d } ]')
+out=$(run "$block" stage branch main)
+expect "known_hosts as a block of lines" "$out" '== d@h2: drupal'
+
+nonmap=$(project environments-list '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments: [stage]')
+out=$(run "$nonmap" stage branch main)
+expect "environments that are no map are named" "$out" 'environments in deploy.yml must map each environment'
+
+app=$(project app-checks '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 40001, restart: x, entry: /home/n/app.js } ]
+  zero:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 0, restart: x } ]
+  list-restart:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 40001, restart: [a, b] } ]')
+out=$(run "$app" stage branch main)
+expect "an absolute entry is refused" "$out" 'entry of n@h in deploy.yml must be a path in the home'
+out=$(run "$app" zero branch main)
+expect "port 0 is refused" "$out" 'needs a port from 1 to 65535'
+out=$(run "$app" list-restart branch main)
+expect "a restart that is a list is refused" "$out" 'for path, webroot, url, restart and entry'
+rm "$app/conf/routing.htaccess"
+out=$(run "$app" zero branch main)
+expect "a decoupled project without routing file is refused" "$out" 'conf/routing.htaccess with its proxy to 127.0.0.1:3000 is missing'
+rm -r "$app/nextjs"
+out=$(run "$app" zero branch main)
+expect "decoupled: true without the app folder is refused" "$out" 'nextjs/package.json is missing'
+
+# A token in the origin's address never shows.
+local_run=$(project local-run '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+git -C "$local_run" init -q
+echo '<?php' >"$local_run/web/index.php"
+git -C "$local_run" add web/index.php
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m one
+git -C "$local_run" remote add origin https://x-access-token:ghp_secret@github.com/acme/site.git
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "a local run reads owner/name from origin" "$out" '^export DEPLOY_REPOSITORY=acme/site$'
+expect_not "a token in origin never shows" "$out" 'ghp_secret'
+git -C "$local_run" remote set-url origin https://github.com/acme/site.git/
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "an origin ending in .git/ gives owner/name" "$out" '^export DEPLOY_REPOSITORY=acme/site$'
+
+# What the server printed last reaches Slack when no step named an error:
+# ssh is replaced by a script that prints a failing composer run.
+mkdir -p "$work/bin"
+cat >"$work/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+cat >/dev/null
+printf '::group::Composer install\n  Problem 1\n    - Root composer.json requires drupal/core 99, found none.\n::endgroup::\n::error::Step failed: Composer install (exit code 2)\n'
+exit 2
+SSH
+chmod +x "$work/bin/ssh"
+: >"$work/state-ssh"
+out=$( (cd "$local_run" && PATH="$work/bin:$PATH" GITHUB_ACTIONS=true DEPLOY_STATE="$work/state-ssh" \
+  DEPLOY_ENVIRONMENT=stage GITHUB_REPOSITORY=example/site GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
+  GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main bash "$package_dir/bin/deploy" 2>&1) || true)
+state=$(cat "$work/state-ssh")
+expect "a failed step is recorded" "$state" '^failed_at=.*Composer\\ install'
+expect "the last output line is the reason" "$state" 'Root\\ composer.json\\ requires\\ drupal/core\\ 99'
+
+# A list item of several lines would run line by line: refused.
+multi=$(project multi-line-command '
+known_hosts: ["h ssh-ed25519 AAAA"]
+commands:
+  - |
+    cd web/themes/custom/x
+    npm run build
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+out=$(run "$multi" stage branch main)
+expect "a list item of several lines is refused" "$out" 'a list of one-line commands'
+
+block_commands=$(project block-commands '
+known_hosts: ["h ssh-ed25519 AAAA"]
+commands: |
+  drush cr
+  echo done
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+out=$(run "$block_commands" stage branch main)
+expect "commands as a block of lines" "$out" "DEPLOY_COMMANDS=\\\$'drush cr\\\\necho done'"
+
+# A merge key after other keys would be read two ways: refused.
+merge=$(project merge-key-first '
+known_hosts: ["h ssh-ed25519 AAAA"]
+x-site: &site { host: h, user: one-stage }
+environments:
+  stage:
+    drupal: [ { <<: *site, user: two-stage } ]')
+out=$(run "$merge" stage branch main)
+expect "a merge key first is read, its own keys win" "$out" '== two-stage@h: drupal'
+merge=$(project merge-key-late '
+known_hosts: ["h ssh-ed25519 AAAA"]
+x-site: &site { host: h, user: one-stage }
+environments:
+  stage:
+    drupal: [ { user: two-stage, <<: *site } ]')
+out=$(run "$merge" stage branch main)
+expect "a merge key after other keys is refused" "$out" 'put each merge key \(<<:\) first in its map'
+
+# The app websites get no package token.
+two_kinds=$(project two-kinds '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]
+  webroot-link:
+    drupal: [ { host: h, user: d, links: { www: web } } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]')
+out=$(run "$two_kinds" stage branch main)
+expect "Drupal websites get the package token" "$out" '^DEPLOY_COMPOSER_TOKEN: set, not exported$'
+app_part=$(sed -n '/: app$/,$p' <<<"$out")
+expect "the app website is in the output" "$app_part" '== n@h: app'
+expect "an app website without entry starts app.js" "$app_part" "^export DEPLOY_APP_ENTRY=app.js$"
+expect_not "app websites get no package token" "$app_part" 'DEPLOY_COMPOSER_TOKEN'
+out=$(run "$two_kinds" webroot-link branch main)
+expect "decoupled: a link on the web root is refused" "$out" 'www would replace the checkout or the web root'
+
+# Empty paths and ports written as decimals.
+values=$(project values '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  empty-path:
+    drupal: [ { host: h, user: d, path: "" } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]
+  decimal-port:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 40001.0, restart: x } ]')
+out=$(run "$values" empty-path branch main)
+expect "an empty path is refused" "$out" 'text \(not empty\) for path'
+out=$(run "$values" decimal-port branch main)
+expect "a port written as a decimal is sent as a whole number" "$out" '^export DEPLOY_APP_PORT=40001$'
+expect_not "no decimal port is sent" "$out" '40001\.0'
+
+# On a developer machine: a stable tag before a pre-release on the same
+# commit, and files are read from the commit, not from disk.
+git -C "$local_run" -c user.email=t@t -c user.name=t -c tag.gpgSign=false tag -a v1.2.3-rc.1 -m rc
+git -C "$local_run" tag v1.2.3
+cat >"$local_run/deploy.yml" <<YML
+known_hosts: ["h ssh-ed25519 $key_a"]
+environments:
+  production:
+    drupal: [ { host: h, user: d } ]
+YML
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "a local run takes the stable tag of the commit" "$out" 'at v1\.2\.3 \('
+cat >"$local_run/deploy.yml" <<YML
+known_hosts: ["h ssh-ed25519 $key_a"]
+environments:
+  production:
+    drupal: [ { host: h, user: d, links: { cnf/php.ini: conf/php.ini } } ]
+YML
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "a file only on disk is not in the commit" "$out" 'conf/php.ini is not in the commit'
+git -C "$local_run" add conf/php.ini
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m php.ini
+git -C "$local_run" tag v1.2.4
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "a file in the commit passes" "$out" '^export DEPLOY_LINKS='
+
+# A "." in a path is refused: git on the server cannot read "./nextjs".
+dot=$(project dot-path '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+app_dir: ./nextjs
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]
+  webroot-dot:
+    app_dir: nextjs
+    drupal: [ { host: h, user: d, webroot: . } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]')
+out=$(run "$dot" stage branch main)
+expect "app_dir ./nextjs is refused" "$out" 'app_dir in deploy.yml must be a plain relative path'
+out=$(run "$dot" webroot-dot branch main)
+expect "webroot . is refused" "$out" 'webroot of d@h in deploy.yml must be a path in the home'
+
+# Settings that pass alone but would break a step on the server.
+breaking=$(project breaking '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  docroot-typo:
+    docroot: webroot
+    drupal: [ { host: h, user: d } ]
+  link-on-checkout:
+    drupal: [ { host: h, user: d, path: project, links: { project: conf } } ]
+  two-documents:
+    drupal: [ { host: h, user: d } ]
+---
+maintenance: true')
+out=$(run "$breaking" docroot-typo branch main)
+expect "two YAML documents are refused" "$out" 'must hold one YAML document'
+sed -i.bak '/^---$/,$d' "$breaking/deploy.yml"
+out=$(run "$breaking" docroot-typo branch main)
+expect "a docroot that is not in the commit is refused" "$out" 'the folder webroot is not in the commit'
+sed -i.bak 's#^    docroot: webroot$#    docroot: web/#' "$breaking/deploy.yml"
+out=$(run "$breaking" docroot-typo branch main)
+expect "a docroot with a trailing / is named as such" "$out" 'docroot in deploy.yml must be a plain relative path'
+out=$(run "$breaking" link-on-checkout branch main)
+expect "a link on the checkout is refused" "$out" 'project would replace the checkout or the web root'
+
+# Keys deploy.yml does not know, overlapping paths and builds without what
+# npm needs.
+strict=$(project strict '
+known_hosts: ["h ssh-ed25519 AAAA"]
+theme: web/themes/custom/x
+maintainance: true
+x-free: { anything: 1 }
+environments:
+  typo:
+    drupal: [ { host: h, user: d, paht: project } ]
+  links:
+    maintainance: ~
+    drupal: [ { host: h, user: d, links: { cnf: conf, cnf/php.ini: conf/php.ini } } ]')
+out=$(run "$strict" typo branch main)
+expect "unknown keys are refused" "$out" 'keys it does not know \(misspelled\?\): maintainance, environments.typo.drupal: paht, environments.links: maintainance'
+sed -i.bak -e '/^maintainance: true$/d' -e '/^    maintainance: ~$/d' -e 's/ paht: project//' "$strict/deploy.yml"
+out=$(run "$strict" typo branch main)
+expect "x- keys at the top are free" "$out" '== d@h: drupal'
+out=$(run "$strict" links branch main)
+expect "links in each other are refused" "$out" 'cnf/php.ini and cnf lie in each other'
+sed -i.bak 's/^theme: .*$/theme: conf/' "$strict/deploy.yml"
+out=$(run "$strict" typo branch main)
+expect "a theme without package-lock.json is refused" "$out" 'conf/package-lock.json is not in the commit'
+echo '{}' >"$strict/conf/package-lock.json"
+echo '{"scripts": {"build": "x"}}' >"$strict/conf/package.json"
+out=$(run "$strict" typo branch main)
+expect "a theme without its script is refused" "$out" 'conf/package.json has no script "live"'
+nested=$(project nested '
+known_hosts: ["h ssh-ed25519 AAAA"]
+decoupled: true
+environments:
+  webroot:
+    drupal: [ { host: h, user: d, path: site, webroot: site/web } ]
+    app: [ { host: h, user: n, port: 40001, restart: x } ]
+  entry:
+    drupal: [ { host: h, user: d } ]
+    app: [ { host: h, user: n, port: 40001, restart: x, entry: app/current/app.js } ]')
+out=$(run "$nested" webroot branch main)
+expect "decoupled: a web root in the checkout is refused" "$out" 'the routing would write into the checkout ~/site'
+out=$(run "$nested" entry branch main)
+expect "an app start file in the app folder is refused" "$out" "the start file cannot lie in the app's folder ~/app"
+rm "$nested/nextjs/package-lock.json"
+out=$(run "$nested" entry branch main)
+expect "decoupled: an app without package-lock.json is refused" "$out" 'nextjs/package-lock.json is missing'
+echo '{}' >"$nested/nextjs/package-lock.json"
+echo '{"scripts": {}}' >"$nested/nextjs/package.json"
+out=$(run "$nested" entry branch main)
+expect "decoupled: an app without build script is refused" "$out" 'nextjs/package.json has no build script'
+
+folded=$(project folded-key "
+known_hosts:
+  - h ssh-ed25519 ${key_a:0:30}
+    ${key_a:30}
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]")
+out=$(run "$folded" stage branch main)
+expect "a host key that YAML folded over two lines is refused" "$out" 'known_hosts in deploy.yml has no valid key of h '
+
+slash=$(project slash-env '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  preview/eu:
+    drupal: [ { host: h, user: d } ]')
+out=$(run "$slash" preview/eu branch main)
+expect "an environment name with / is refused" "$out" 'The environment "preview/eu" in deploy.yml needs a name of letters'
+
+merges=$(project merges '
+known_hosts: ["h ssh-ed25519 AAAA"]
+x-site: &site { host: h, user: d }
+environments:
+  inplace:
+    drupal:
+      - <<: &paths { path: project }
+        host: h
+        user: d
+  inline:
+    drupal:
+      - <<: [*site, { path: project }]')
+out=$(run "$merges" inplace branch main)
+expect "a merge of an anchor defined in place is refused" "$out" 'merge only anchors'
+out=$(run "$merges" inline branch main)
+expect "a merge list with a map in place is refused" "$out" 'merge only anchors'
+anchors=$(project merge-anchors '
+known_hosts: ["h ssh-ed25519 AAAA"]
+x-site: &site { host: h, user: d }
+x-paths: &paths { path: project }
+environments:
+  list:
+    drupal:
+      - <<: [*site, *paths]')
+out=$(run "$anchors" list branch main)
+expect "a merge list of anchors is read" "$out" 'DEPLOY_PATH=project'
+
+# Ruby (YAML 1.1) would read 010 as 8, yq (YAML 1.2) as 10.
+if ! command -v yq >/dev/null 2>&1; then
+  octal=$(project octal '
+known_hosts: ["h ssh-ed25519 AAAA"]
+dumps_keep: 010
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+  out=$(run "$octal" stage branch main)
+  expect "Ruby: a number that YAML 1.2 reads otherwise is refused" "$out" 'write numbers as plain decimals'
+  sed -i.bak 's/^dumps_keep: 010$/dumps_keep: !!int 010/' "$octal/deploy.yml"
+  out=$(run "$octal" stage branch main)
+  expect "Ruby: a tagged number is refused" "$out" 'use no tags such as !!int'
+fi
+
+echo "$passed passed, $failed failed."
+[ "$failed" = 0 ]

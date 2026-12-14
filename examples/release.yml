@@ -1,0 +1,52 @@
+# Copy to .github/workflows/release.yml of the project.
+#
+# A push to main releases stage; publishing a pre-release releases
+# integration; production is started by hand on a stable tag ("Use workflow
+# from" the tag, environment "production"). deploy.yml says where each
+# environment's websites are. Never add pull_request or pull_request_target:
+# code of a fork would get the SSH key.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  release:
+    # "published" also covers a pre-release published from a draft.
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment
+        type: choice
+        options: [stage, integration, production]
+        default: production
+
+# The job's own token, which fetches the project on the servers, reads this
+# repository and nothing else.
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # A published full release starts nothing: production is started by hand.
+    if: github.event_name != 'release' || github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: release-${{ github.event_name == 'push' && 'stage' || github.event_name == 'release' && 'integration' || inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A tag can be moved: pin the release's commit for a fixed version.
+      - uses: helga-agentur/deploy@v0.1.0
+        with:
+          environment: ${{ github.event_name == 'push' && 'stage' || github.event_name == 'release' && 'integration' || inputs.environment }}
+          ssh-key: ${{ secrets.PRIVATE_KEY_GHA }}
+          # Only for private Composer packages; remove the three lines when
+          # every package is public.
+          github-app-client-id: ${{ vars.DEPLOY_APP_CLIENT_ID }}
+          github-app-private-key: ${{ secrets.DEPLOY_APP_PRIVATE_KEY }}
+          github-app-repositories: package-one,package-two
+          slack-token: ${{ secrets.SLACK_BOT_TOKEN }}

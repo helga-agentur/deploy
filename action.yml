@@ -1,0 +1,72 @@
+name: Helga deploy
+description: Releases a Drupal project, decoupled with turbo-next or not, to its websites over SSH, and reports to Slack.
+
+inputs:
+  environment:
+    description: Environment of deploy.yml to release to.
+    required: true
+  ssh-key:
+    description: Private SSH key that every website of the environment accepts.
+    required: true
+  github-app-client-id:
+    description: Client ID of the GitHub App that reads the private Composer packages. Without it, Composer has the server's own GitHub token or the job's, enough for public packages.
+    required: false
+    default: ""
+  github-app-private-key:
+    description: Private key of that GitHub App.
+    required: false
+    default: ""
+  github-app-repositories:
+    description: The private packages the token may read, comma-separated repository names of the project's owner. Empty means every repository the App is installed on.
+    required: false
+    default: ""
+  slack-token:
+    description: Slack bot token. Without it, nothing is posted.
+    required: false
+    default: ""
+  config:
+    description: Path of the config file.
+    required: false
+    default: deploy.yml
+
+runs:
+  using: composite
+  steps:
+    # A token for this run only: read access to the private packages,
+    # valid for one hour, revoked when the job ends.
+    - id: token
+      if: inputs.github-app-client-id != ''
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.github-app-client-id }}
+        private-key: ${{ inputs.github-app-private-key }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ inputs.github-app-repositories }}
+        permission-contents: read
+
+    - id: deploy
+      shell: bash
+      env:
+        DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        DEPLOY_CONFIG: ${{ inputs.config }}
+        DEPLOY_SSH_KEY: ${{ inputs.ssh-key }}
+        # The project comes with the job's own token: this repository only,
+        # what the workflow's permissions allow, ended with the job.
+        DEPLOY_GITHUB_TOKEN: ${{ github.token }}
+        # Without the App, Composer gets the job's token, unless the server
+        # has a GitHub token of its own for Composer.
+        DEPLOY_COMPOSER_TOKEN: ${{ steps.token.outputs.token }}
+        DEPLOY_STATE: ${{ runner.temp }}/helga-deploy-state
+      run: exec bash "$GITHUB_ACTION_PATH/bin/deploy"
+
+    # Runs after a failed step and after a cancel too.
+    - if: always()
+      shell: bash
+      env:
+        DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        DEPLOY_CONFIG: ${{ inputs.config }}
+        DEPLOY_SLACK_TOKEN: ${{ inputs.slack-token }}
+        DEPLOY_STATE: ${{ runner.temp }}/helga-deploy-state
+        DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        DEPLOY_TOKEN_OUTCOME: ${{ steps.token.outcome }}
+      run: bash "$GITHUB_ACTION_PATH/bin/notify"

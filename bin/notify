@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Posts the result of a release to the Slack channel of deploy.yml, for the
+# environments listed there. On GitHub Actions the action's last step runs
+# it, also after a failed step or a cancel; elsewhere bin/deploy runs it when
+# it ends. A message Slack refuses is a warning, never a failed release.
+#
+# Input, from environment variables:
+#   DEPLOY_ENVIRONMENT    environment of the release
+#   DEPLOY_CONFIG         config file, default deploy.yml
+#   DEPLOY_SLACK_TOKEN    Slack bot token; without it nothing is posted
+#   DEPLOY_OUTCOME        success, failure, cancelled or skipped
+#   DEPLOY_TOKEN_OUTCOME  outcome of the step that creates the GitHub token
+#   DEPLOY_STATE          file in which bin/deploy kept the failed step
+#   DEPLOY_DRY_RUN        1: show the message, post nothing
+
+set -euo pipefail
+
+package_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=../lib/runner.sh
+. "$package_dir/lib/runner.sh"
+
+environment=${DEPLOY_ENVIRONMENT:-}
+config_file=${DEPLOY_CONFIG:-deploy.yml}
+state_file=$(mktemp)
+trap 'rm -f "$state_file"' EXIT
+failed_at=""
+reason=""
+if [ -n "${DEPLOY_STATE:-}" ] && [ -s "$DEPLOY_STATE" ]; then
+  # shellcheck disable=SC1090
+  . "$DEPLOY_STATE"
+fi
+
+[ -n "${DEPLOY_SLACK_TOKEN:-}" ] || exit 0
+[ -f "$config_file" ] || exit 0
+config=$(load_config >/dev/null && printf '%s' "$config") || exit 0
+
+# bin/deploy has checked the slack section; a wrong one never fails here.
+channel=$(jq -r '(.slack | objects | .channel | strings) // empty' <<<"$config" 2>/dev/null || true)
+[ -n "$channel" ] || exit 0
+jq -e --arg env "$environment" '((.slack.notify | arrays) // ["integration", "production"]) | index($env) != null' \
+  <<<"$config" >/dev/null 2>&1 || exit 0
+resolve_ref
+
+case "${DEPLOY_OUTCOME:-failure}" in
+  success) icon=":white_check_mark:" word=SUCCESS ;;
+  cancelled) icon=":warning:" word=CANCELLED ;;
+  *) icon=":x:" word=FAILURE ;;
+esac
+case "${DEPLOY_TOKEN_OUTCOME:-}" in
+  failure) reason="The GitHub token could not be created: check the App's client ID, key and installation." ;;
+  cancelled) icon=":warning:" word=CANCELLED ;;
+esac
+
+# Slack reads &, < and > as markup: a ref name or an error text must not
+# turn into a link or a mention.
+escape() {
+  # LC_ALL=C: macOS's sed stops at bytes that are no UTF-8.
+  printf '%s' "$1" | LC_ALL=C sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+text="$icon *$word:* Release $(escape "$environment") of $(escape "$repository"), $(escape "$ref_name") (${sha:0:7})"
+if [ -n "${GITHUB_ACTOR:-}" ]; then
+  text+=" by $(escape "$GITHUB_ACTOR")"
+fi
+if [ "$word" != SUCCESS ]; then
+  if [ -n "$failed_at" ]; then
+    text+=$'\n'"At $(escape "$failed_at")."
+  fi
+  if [ -n "$reason" ]; then
+    text+=$'\n'"$(escape "$reason")"
+  fi
+fi
+server=${GITHUB_SERVER_URL:-https://github.com}
+links=()
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  links+=("<$server/$repository/actions/runs/$GITHUB_RUN_ID|Run log>")
+fi
+if [ "$ref_type" = tag ]; then
+  links+=("<$server/$repository/releases/tag/$(jq -rn --arg ref "$ref_name" '$ref | @uri')|Release notes>")
+fi
+if [ "${#links[@]}" -gt 0 ]; then
+  text+=$'\n'"${links[0]}${links[1]:+ · ${links[1]}}"
+fi
+
+if [ "${DEPLOY_DRY_RUN:-0}" = 1 ]; then
+  say "Would post to Slack channel $channel: $text"
+  exit 0
+fi
+body=$(jq -n --arg channel "$channel" --arg text "$text" '{channel: $channel, text: $text, unfurl_links: false}')
+if ! response=$(curl -sS --max-time 20 https://slack.com/api/chat.postMessage \
+  -H @<(printf 'Authorization: Bearer %s\n' "$DEPLOY_SLACK_TOKEN") \
+  -H 'Content-Type: application/json; charset=utf-8' --data "$body"); then
+  echo "::warning::Slack could not be reached."
+  exit 0
+fi
+if ! jq -e '.ok' <<<"$response" >/dev/null; then
+  echo "::warning::Slack refused the message: $(jq -r '.error // "unknown error"' <<<"$response")"
+fi

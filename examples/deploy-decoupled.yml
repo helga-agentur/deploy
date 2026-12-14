@@ -1,0 +1,60 @@
+# deploy.yml of a decoupled project with turbo-next: per environment one
+# website for Drupal (it has the domain) and one for the app, as on OpsOne
+# Managed Server. Read by helga-agentur/deploy.
+
+slack:
+  channel: C0123456789
+
+# PHP reads the linked php.ini only after a reload (85: the PHP version).
+commands:
+  - sudo /usr/sbin/service php85-$(id -un) reload
+
+known_hosts:
+  - server.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+
+environments:
+  stage:
+    drupal:
+      - host: server.example.com
+        user: example-stage
+        path: project          # the checkout, in the website's home
+        webroot: www           # gets the routing .htaccess and the link cms
+        url: https://stage.example.com
+        links:
+          cnf/php.ini: conf/php.ini
+    app:
+      - host: server.example.com
+        user: example-stage-node
+        port: 40001            # the app website's port; the routing proxies to it
+        entry: app.js          # the file the website's Node.js daemon starts
+        restart: sudo /usr/bin/monit monitor nodejs-example-stage-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-stage-node restart
+  integration:
+    drupal:
+      - host: server.example.com
+        user: example-int
+        path: project
+        webroot: www
+        url: https://integration.example.com
+        links:
+          cnf/php.ini: conf/php.ini
+    app:
+      - host: server.example.com
+        user: example-int-node
+        port: 40002
+        entry: app.js
+        restart: sudo /usr/bin/monit monitor nodejs-example-int-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-int-node restart
+  production:
+    drupal:
+      - host: server.example.com
+        user: example-live
+        path: project
+        webroot: www
+        url: https://www.example.com
+        links:
+          cnf/php.ini: conf/php.ini
+    app:
+      - host: server.example.com
+        user: example-live-node
+        port: 40003
+        entry: app.js
+        restart: sudo /usr/bin/monit monitor nodejs-example-live-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-live-node restart

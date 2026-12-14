@@ -1,0 +1,537 @@
+#!/usr/bin/env bash
+# Releases the checked-out project to every website of one environment.
+#
+# Runs from the project's root: on GitHub Actions through action.yml, or on a
+# developer machine. Reads deploy.yml and checks every setting, then sends
+# server/drupal.sh (and for a decoupled project server/app.sh) over SSH to
+# each website, and checks the addresses. bin/notify reports the result to
+# Slack: on GitHub Actions as the action's last step, elsewhere when this
+# script ends.
+#
+# Input, from environment variables:
+#   DEPLOY_ENVIRONMENT     environment of deploy.yml to release to (required)
+#   DEPLOY_CONFIG          config file, default deploy.yml
+#   DEPLOY_SSH_KEY         private SSH key; without it the running ssh-agent is used
+#   DEPLOY_GITHUB_TOKEN    token with which the servers fetch the project; on
+#                          GitHub Actions the job's own token. Without it, the
+#                          servers use their deploy keys.
+#   DEPLOY_COMPOSER_TOKEN  token with which Composer reads private packages
+#   DEPLOY_SLACK_TOKEN     Slack bot token, for a run outside GitHub Actions
+#   DEPLOY_STATE           file that keeps the failed step for bin/notify
+#   DEPLOY_DRY_RUN         1: show what would run, connect nowhere
+# GitHub Actions sets GITHUB_*. Elsewhere the commit checked out is released;
+# it has to be pushed, because the servers fetch it from GitHub.
+
+set -euo pipefail
+
+package_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=../lib/runner.sh
+. "$package_dir/lib/runner.sh"
+
+environment=${DEPLOY_ENVIRONMENT:-}
+config_file=${DEPLOY_CONFIG:-deploy.yml}
+dry_run=${DEPLOY_DRY_RUN:-0}
+state_file=${DEPLOY_STATE:-}
+own_state=0
+if [ -z "$state_file" ]; then
+  state_file=$(mktemp)
+  own_state=1
+fi
+: >"$state_file"
+workdir=$(mktemp -d)
+agent_started=0
+config=""
+
+# Sets the variable $1 from the environment's setting $2, else the top-level
+# one, else the default $3. A key that is there with an empty value (null)
+# counts: it gives an empty text. Lists become one line per item.
+get_setting() {
+  local _setting
+  _setting=$(jq -r --arg key "$2" --arg default "$3" --arg env "$environment" '
+    .environments[$env] as $e
+    | if ($e | has($key)) then $e[$key] elif has($key) then .[$key] else $default end
+    | if . == null then "" elif type == "array" then map(tostring) | join("\n") else tostring end' <<<"$config") ||
+    fail "Reading $2 from $config_file failed."
+  printf -v "$1" '%s' "$_setting"
+}
+
+# Fails unless the setting $1, wherever it is given (at the top or in the
+# environment), is empty or passes the jq test $2. $3 says what it must be.
+check_type() {
+  jq -e --arg key "$1" --arg env "$environment" "
+    [ (if has(\$key) then .[\$key] else empty end),
+      (.environments[\$env] | if has(\$key) then .[\$key] else empty end) ]
+    | all(. == null or ($2))" <<<"$config" >/dev/null ||
+    fail "$1 in $config_file must be $3."
+}
+
+# Sets the variable $1 to 1 or 0 from the true/false setting $2.
+get_flag() {
+  local _flag
+  get_setting _flag "$2" "$3"
+  case "$_flag" in
+    true) printf -v "$1" 1 ;;
+    false) printf -v "$1" 0 ;;
+    *) fail "$2 in $config_file must be true or false, not \"$_flag\"." ;;
+  esac
+}
+
+# Sets the variable $1 from the key $3 of the website $2 (JSON), else $4.
+get_website() {
+  local _website
+  _website=$(jq -r --arg key "$3" --arg default "$4" '.[$key] // $default | tostring' <<<"$2") ||
+    fail "Reading $3 of a website in $config_file failed."
+  printf -v "$1" '%s' "$_website"
+}
+
+# Whether the commit to release has the file (or with $2 = tree, the
+# folder) $1. Read from the commit where the checkout has it, so that an
+# untracked file on a developer machine does not count; else from disk.
+in_commit() {
+  if git cat-file -e "$sha^{commit}" 2>/dev/null; then
+    if [ "${2:-}" = tree ]; then
+      [ "$(git cat-file -t "$sha:$1" 2>/dev/null)" = tree ]
+    else
+      git cat-file -e "$sha:$1" 2>/dev/null
+    fi
+  elif [ "${2:-}" = tree ]; then
+    [ -d "$1" ]
+  else
+    [ -e "$1" ]
+  fi
+}
+
+# Prints the file $1 of the commit to release (see in_commit).
+commit_file() {
+  if git cat-file -e "$sha^{commit}" 2>/dev/null; then
+    git show "$sha:$1" 2>/dev/null
+  else
+    cat "$1" 2>/dev/null
+  fi
+}
+
+# Whether the paths $1 and $2 are the same or one lies in the other.
+overlaps() {
+  [ "$1" = "$2" ] || [[ $1 == "$2"/* ]] || [[ $2 == "$1"/* ]]
+}
+
+# Whether $1 is a path below a folder: no leading /, no "." or "..", plain
+# names. git on the server reads "./app" relative to a working tree it does
+# not have.
+relative_path() {
+  [[ $1 =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && ! [[ $1 =~ (^|/)\.\.?(/|$) ]]
+}
+
+# Checks the website $1 (JSON) of the kind $2 (drupal or app).
+check_website() {
+  local website=$1 kind=$2 host user key value
+  jq -e '(.host | type) == "string" and (.user | type) == "string"
+    and all(.path, .webroot, .url, .restart, .entry; . == null or (type == "string" and . != ""))' <<<"$website" >/dev/null ||
+    fail "Each website of $environment in $config_file needs host and user, and text (not empty) for path, webroot, url, restart and entry."
+  get_website host "$website" host ""
+  get_website user "$website" user ""
+  [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] && [[ $user =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+    fail "A website of $environment in $config_file has no valid host or user."
+  # -F finds the host's lines by name; -l reads their keys (a key that YAML
+  # folded over two lines is no key).
+  ssh-keygen -F "$host" -f "$workdir/known_hosts" 2>/dev/null | ssh-keygen -l -f /dev/stdin >/dev/null 2>&1 ||
+    fail "known_hosts in $config_file has no valid key of $host (write each line on one line, or as a list)."
+  for key in path webroot entry; do
+    get_website value "$website" "$key" ""
+    if [ -n "$value" ] && ! relative_path "$value"; then
+      fail "$key of $user@$host in $config_file must be a path in the home, such as app.js or web."
+    fi
+  done
+  get_website value "$website" url ""
+  if [ -n "$value" ] && ! [[ $value =~ ^https?:// ]]; then
+    fail "url of $user@$host in $config_file must start with https:// or http://."
+  fi
+  if [ "$kind" = drupal ]; then
+    jq -e '(.links // {}) | type == "object" and all(.[]; type == "string")' <<<"$website" >/dev/null ||
+      fail "links of $user@$host in $config_file must map each link to a file."
+    local link target own_path own_webroot other links_seen=""
+    get_website own_path "$website" path web
+    get_website own_webroot "$website" webroot www
+    if [ "$decoupled" = 1 ] && overlaps "$own_webroot" "$own_path"; then
+      fail "webroot of $user@$host in $config_file: the routing would write into the checkout ~/$own_path."
+    fi
+    while IFS=$'\t' read -r link target; do
+      relative_path "$link" && relative_path "$target" ||
+        fail "links of $user@$host in $config_file: \"$link\" and \"$target\" must be paths in the home and in the project."
+      in_commit "$target" || fail "links of $user@$host in $config_file: $target is not in the commit."
+      # A link would move the checkout, or the web root that the routing
+      # writes, out of the way.
+      if overlaps "$link" "$own_path" || { [ "$decoupled" = 1 ] && overlaps "$link" "$own_webroot"; }; then
+        fail "links of $user@$host in $config_file: $link would replace the checkout or the web root."
+      fi
+      while IFS= read -r other; do
+        if [ -n "$other" ] && overlaps "$link" "$other"; then
+          fail "links of $user@$host in $config_file: $link and $other lie in each other."
+        fi
+      done <<<"$links_seen"
+      links_seen+="$link"$'\n'
+    done < <(jq -r '(.links // {}) | to_entries[] | "\(.key)\t\(.value)"' <<<"$website")
+  else
+    get_website value "$website" restart ""
+    [ -n "$value" ] || fail "The app website $user@$host in $config_file has no restart command."
+    local entry app_path
+    get_website entry "$website" entry app.js
+    get_website app_path "$website" path app
+    if overlaps "$entry" "$app_path"; then
+      fail "entry of $user@$host in $config_file: the start file cannot lie in the app's folder ~/$app_path."
+    fi
+    value=$(jq -r '.port | if type == "number" and . == floor and . >= 1 and . <= 65535 then floor | tostring else "" end' <<<"$website")
+    [ -n "$value" ] || fail "The app website $user@$host in $config_file needs a port from 1 to 65535."
+  fi
+}
+
+# Reads and checks every setting, and what the release needs from the
+# project, before anything connects anywhere.
+load_settings() {
+  jq -e '.environments | type == "object"' <<<"$config" >/dev/null ||
+    fail "environments in $config_file must map each environment's name to its settings."
+  config_env=$(jq -c --arg env "$environment" '.environments[$env] | objects' <<<"$config")
+  [ -n "$config_env" ] || fail "$config_file has no environment \"$environment\"."
+  # It names the dumps on the servers.
+  [[ $environment =~ ^[A-Za-z0-9._-]+$ ]] ||
+    fail "The environment \"$environment\" in $config_file needs a name of letters, digits, ., _ and -."
+
+  # A misspelled key would fall back to its default without a word. Keys that
+  # start with x- at the top are free, such as for anchors.
+  local unknown
+  unknown=$(jq -r '
+    ["tags", "app_dir", "docroot", "theme", "theme_script", "commands", "maintenance",
+      "composer_dev", "dumps_keep", "releases_keep"] as $settings
+    | def extra($known): keys - $known | .[];
+    ((keys | map(select(startswith("x-") | not))) - $settings - ["decoupled", "slack", "known_hosts", "environments"] | .[]),
+    ((.slack | objects | extra(["channel", "notify"])) | "slack: \(.)"),
+    (.environments | to_entries[] | .key as $env | .value | objects
+      | ((extra($settings + ["drupal", "app"])) | "environments.\($env): \(.)"),
+        ((.drupal | arrays | .[] | objects | extra(["host", "user", "path", "url", "webroot", "links"])) | "environments.\($env).drupal: \(.)"),
+        ((.app | arrays | .[] | objects | extra(["host", "user", "port", "restart", "entry", "path", "url"])) | "environments.\($env).app: \(.)"))
+  ' <<<"$config" | head -n 5 | paste -sd ',' - | sed 's/,/, /g')
+  [ -z "$unknown" ] || fail "$config_file has keys it does not know (misspelled?): $unknown."
+
+  check_type tags 'type == "string"' 'stable, release or any'
+  check_type app_dir 'type == "string"' 'a folder of the project'
+  check_type docroot 'type == "string"' 'a folder of the project'
+  check_type theme 'type == "string"' 'a folder of the project'
+  check_type theme_script 'type == "string"' 'the name of an npm script'
+  check_type commands 'type == "string" or (type == "array" and all(.[]; type == "string" and (rtrimstr("\n") | contains("\n") | not)))' 'a command or a list of one-line commands (quote a command that contains ": ")'
+  check_type maintenance 'type == "boolean"' 'true or false'
+  check_type composer_dev 'type == "boolean"' 'true or false'
+  check_type dumps_keep 'type == "number"' 'a number'
+  check_type releases_keep 'type == "number"' 'a number'
+
+  local default_tags=any
+  case "$environment" in
+    production) default_tags=stable ;;
+    integration) default_tags=release ;;
+  esac
+  get_setting tags tags "$default_tags"
+  case "$tags" in
+    stable | release | any) ;;
+    *) fail "tags of $environment in $config_file must be stable, release or any, not \"$tags\"." ;;
+  esac
+
+  get_setting app_dir app_dir nextjs
+  relative_path "$app_dir" || fail "app_dir in $config_file must be a plain relative path (see the README)."
+  local decoupled_setting
+  decoupled_setting=$(jq -r 'if has("decoupled") then .decoupled | tostring else "auto" end' <<<"$config")
+  case "$decoupled_setting" in
+    true) decoupled=1 ;;
+    false) decoupled=0 ;;
+    auto)
+      decoupled=0
+      if in_commit "$app_dir/package.json" && {
+        commit_file composer.json | jq -e '.name == "helga-agentur/turbo-next"' >/dev/null 2>&1 ||
+          commit_file composer.lock | jq -e 'any(.packages[]?; .name == "helga-agentur/turbo-next")' >/dev/null 2>&1
+      }; then
+        decoupled=1
+      fi
+      # Listed app websites that a failed detection would leave out unsaid.
+      if [ "$decoupled" = 0 ] && jq -e '(.app | arrays | length) > 0' <<<"$config_env" >/dev/null; then
+        fail "$environment in $config_file lists app websites, but the project does not look decoupled: $app_dir/package.json must be in the commit, and composer.json or composer.lock must name helga-agentur/turbo-next (or set decoupled to true or false)."
+      fi
+      ;;
+    *) fail "decoupled in $config_file must be auto, true or false, not \"$decoupled_setting\"." ;;
+  esac
+  if [ "$decoupled" = 1 ]; then
+    in_commit "$app_dir/package.json" || fail "The project is decoupled, but $app_dir/package.json is missing."
+    in_commit "$app_dir/package-lock.json" || in_commit "$app_dir/npm-shrinkwrap.json" ||
+      fail "The project is decoupled, but $app_dir/package-lock.json is missing: npm ci needs it."
+    commit_file "$app_dir/package.json" | jq -e '.scripts.build | strings' >/dev/null 2>&1 ||
+      fail "The project is decoupled, but $app_dir/package.json has no build script."
+    commit_file conf/routing.htaccess | grep -q '127\.0\.0\.1:3000' ||
+      fail "The project is decoupled, but conf/routing.htaccess with its proxy to 127.0.0.1:3000 is missing."
+  fi
+
+  local is_production=false
+  if [ "$environment" = production ]; then
+    is_production=true
+  fi
+  get_flag maintenance maintenance "$is_production"
+  get_flag composer_dev composer_dev false
+  get_setting dumps_keep dumps_keep "$([ "$is_production" = true ] && echo 2 || echo 1)"
+  get_setting releases_keep releases_keep 3
+  [[ $dumps_keep =~ ^[0-9]+$ ]] || fail "dumps_keep in $config_file must be a whole number."
+  [[ $releases_keep =~ ^[1-9][0-9]*$ ]] || fail "releases_keep in $config_file must be a whole number above 0."
+  get_setting docroot docroot web
+  relative_path "$docroot" || fail "docroot in $config_file must be a plain relative path (see the README)."
+  in_commit "$docroot" tree || fail "docroot in $config_file: the folder $docroot is not in the commit."
+  get_setting theme theme ""
+  if [ -n "$theme" ]; then
+    relative_path "$theme" || fail "theme in $config_file must be a plain relative path (see the README)."
+    in_commit "$theme" tree || fail "theme in $config_file: the folder $theme is not in the commit."
+  fi
+  get_setting theme_script theme_script live
+  if [ -n "$theme" ]; then
+    [[ $theme_script =~ ^[A-Za-z0-9:._-]+$ ]] || fail "theme_script in $config_file must name an npm script."
+    in_commit "$theme/package-lock.json" || in_commit "$theme/npm-shrinkwrap.json" ||
+      fail "theme in $config_file: $theme/package-lock.json is not in the commit, and npm ci needs it."
+    commit_file "$theme/package.json" | jq -e --arg script "$theme_script" '.scripts[$script] | strings' >/dev/null 2>&1 ||
+      fail "theme_script in $config_file: $theme/package.json has no script \"$theme_script\"."
+  fi
+  get_setting commands commands ""
+
+  jq -e '(.slack // {}) | type == "object" and ((.channel // "") | type == "string")
+    and ((.notify // []) | type == "array" and all(.[]; type == "string"))' <<<"$config" >/dev/null ||
+    fail "slack in $config_file needs a channel ID and, if given, a list of environments to notify."
+
+  jq -e '(.known_hosts // []) | type == "string" or (type == "array" and all(.[]; type == "string"))' <<<"$config" >/dev/null ||
+    fail "known_hosts in $config_file must be lines as ssh-keyscan prints them."
+  jq -r '.known_hosts // [] | if type == "string" then . else join("\n") end' <<<"$config" |
+    grep -v '^[[:space:]]*$' >"$workdir/known_hosts" || true
+  [ -s "$workdir/known_hosts" ] || fail "$config_file has no known_hosts: SSH would not know whom it talks to."
+
+  local kind
+  for kind in drupal app; do
+    jq -e --arg kind "$kind" '(.[$kind] // []) | type == "array"' <<<"$config_env" >/dev/null ||
+      fail "$kind of $environment in $config_file must be a list of websites."
+  done
+  drupal_sites=()
+  app_sites=()
+  local website
+  while IFS= read -r website; do
+    check_website "$website" drupal
+    drupal_sites+=("$website")
+  done < <(jq -c '(.drupal // [])[]' <<<"$config_env")
+  [ "${#drupal_sites[@]}" -gt 0 ] || fail "$environment in $config_file lists no Drupal website."
+  app_port=""
+  if [ "$decoupled" = 1 ]; then
+    while IFS= read -r website; do
+      check_website "$website" app
+      app_sites+=("$website")
+    done < <(jq -c '(.app // [])[]' <<<"$config_env")
+    [ "${#app_sites[@]}" -gt 0 ] || fail "The project is decoupled, but $environment in $config_file lists no app website."
+    # The Drupal websites' routing goes to the first app website.
+    app_port=$(jq -r '.port | floor | tostring' <<<"${app_sites[0]}")
+  fi
+}
+
+# The tag rule of the environment: stable takes only vX.Y.Z, release also
+# vX.Y.Z-suffix, any takes every commit.
+check_ref() {
+  local stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+  local release='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+  case "$tags" in
+    stable)
+      [ "$ref_type" = tag ] && [[ $ref_name =~ $stable ]] ||
+        fail "$environment takes a stable tag such as v1.2.3, not $ref_type $ref_name."
+      ;;
+    release)
+      [ "$ref_type" = tag ] && [[ $ref_name =~ $release ]] ||
+        fail "$environment takes a tag such as v1.2.3-rc.1 or v1.2.3, not $ref_type $ref_name."
+      ;;
+  esac
+}
+
+# Appends "export NAME=value" to $remote_env.
+add_env() {
+  remote_env+=$(printf 'export %s=%q' "$1" "$2")$'\n'
+}
+
+# Sets $remote_env: the variables for the server script of the website $1
+# (JSON), kind $2 (drupal or app). The tokens are not among them: release()
+# adds them without export, so only git and Composer get them.
+build_env() {
+  local website=$1 kind=$2 value
+  remote_env=""
+  add_env DEPLOY_ENVIRONMENT "$environment"
+  add_env DEPLOY_REPOSITORY "$repository"
+  add_env DEPLOY_SHA "$sha"
+  add_env DEPLOY_REF "$ref_name"
+  add_env DEPLOY_DECOUPLED "$decoupled"
+  if [ "$kind" = drupal ]; then
+    add_env DEPLOY_APP_PORT "$app_port"
+    get_website value "$website" path web
+    add_env DEPLOY_PATH "$value"
+    get_website value "$website" webroot www
+    add_env DEPLOY_WEBROOT "$value"
+    value=$(jq -r '(.links // {}) | to_entries | map("\(.key)\t\(.value)") | join("\n")' <<<"$website")
+    add_env DEPLOY_LINKS "$value"
+    add_env DEPLOY_DOCROOT "$docroot"
+    add_env DEPLOY_MAINTENANCE "$maintenance"
+    add_env DEPLOY_DUMPS_KEEP "$dumps_keep"
+    add_env DEPLOY_COMPOSER_DEV "$composer_dev"
+    add_env DEPLOY_THEME "$theme"
+    add_env DEPLOY_THEME_SCRIPT "$theme_script"
+    add_env DEPLOY_COMMANDS "$commands"
+  else
+    value=$(jq -r '.port | floor | tostring' <<<"$website")
+    add_env DEPLOY_APP_PORT "$value"
+    get_website value "$website" path app
+    add_env DEPLOY_PATH "$value"
+    add_env DEPLOY_APP_DIR "$app_dir"
+    get_website value "$website" entry app.js
+    add_env DEPLOY_APP_ENTRY "$value"
+    get_website value "$website" restart ""
+    add_env DEPLOY_APP_RESTART "$value"
+    add_env DEPLOY_RELEASES_KEEP "$releases_keep"
+  fi
+}
+
+# Releases one website. $1 the website as JSON, $2 drupal or app.
+release() {
+  local website=$1 kind=$2 host user target
+  get_website host "$website" host ""
+  get_website user "$website" user ""
+  target="$user@$host"
+  build_env "$website" "$kind"
+  state_set failed_at "$target"
+
+  say ""
+  say "== $target: $kind"
+  if [ "$dry_run" = 1 ]; then
+    printf '%s' "$remote_env"
+    say "DEPLOY_GITHUB_TOKEN: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "set, not exported" || echo "not set")"
+    if [ "$kind" = drupal ]; then
+      say "DEPLOY_COMPOSER_TOKEN: $([ -n "${DEPLOY_COMPOSER_TOKEN:-}" ] && echo "set, not exported" || echo "not set")"
+    fi
+    say "Would run server/common.sh and server/$kind.sh there."
+    return
+  fi
+
+  local log="$workdir/$kind-$user.log"
+  if {
+    # A login profile with "set -a" would export every variable that
+    # follows, the tokens and the functions' own included.
+    printf 'set +a\n'
+    printf '%s' "$remote_env"
+    # export -n: also when the login profile exports every variable (set -a).
+    # Only Drupal websites run Composer: the app websites get no package token.
+    printf 'DEPLOY_GITHUB_TOKEN=%q\nexport -n DEPLOY_GITHUB_TOKEN\n' "${DEPLOY_GITHUB_TOKEN:-}"
+    if [ "$kind" = drupal ]; then
+      printf 'DEPLOY_COMPOSER_TOKEN=%q\nexport -n DEPLOY_COMPOSER_TOKEN\n' "${DEPLOY_COMPOSER_TOKEN:-}"
+    fi
+    cat "$package_dir/server/common.sh" "$package_dir/server/$kind.sh"
+    printf '\nmain\nexit $?\n'
+  } | ssh "${ssh_options[@]}" -- "$target" 'bash -l -s' 2>&1 | tee "$log"; then
+    return
+  fi
+  local last_step reason
+  last_step=$(grep -a '^::group::' "$log" | tail -n 1 | LC_ALL=C sed 's/^::group:://' || true)
+  state_set failed_at "$target${last_step:+, step \"$last_step\"}"
+  # The error the script named, else the last output line: what composer,
+  # drush or npm said last, or what SSH said when the script never ran.
+  reason=$(grep -a '^::error::' "$log" | grep -av '^::error::Step failed' | tail -n 1 | LC_ALL=C sed 's/^::error:://' || true)
+  if [ -z "$reason" ]; then
+    reason=$(grep -av '^::' "$log" | grep -av '^[[:space:]]*$' | tail -n 1 || true)
+  fi
+  if ! grep -aq '^::error::' "$log"; then
+    echo "::error::The release on $target failed${last_step:+ at step \"$last_step\"}."
+  fi
+  # SSH ends its lines with a carriage return.
+  state_set reason "${reason%$'\r'}"
+  exit 1
+}
+
+# Requests an address until it answers: below 400, or 401 for a site behind
+# a password. Redirects are followed.
+check_url() {
+  local url=$1 code=000 curl_exit=0 try
+  state_set failed_at "the check of $url"
+  if [ "$dry_run" = 1 ]; then
+    say "Would check $url."
+    return
+  fi
+  for try in 1 2 3 4 5; do
+    # A curl that fails keeps the code of the last redirect: no answer.
+    curl_exit=0
+    code=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 30 "$url") || curl_exit=$?
+    if [ "$curl_exit" = 0 ] && { [ "$code" = 401 ] || { [ "$code" != 000 ] && [ "$code" -lt 400 ]; }; }; then
+      say "$url answers with $code."
+      return
+    fi
+    sleep 5
+  done
+  if [ "$curl_exit" != 0 ]; then
+    fail "$url gives no answer (curl exit code $curl_exit, after HTTP $code; 47: too many redirects, 6: host not found, 60: certificate)."
+  fi
+  fail "$url answers with $code."
+}
+
+on_exit() {
+  local code=$?
+  if [ "$agent_started" = 1 ]; then
+    ssh-agent -k >/dev/null 2>&1 || true
+  fi
+  rm -rf "$workdir"
+  # On GitHub Actions the action's last step reports, also after a cancel.
+  if [ "${GITHUB_ACTIONS:-}" != true ]; then
+    DEPLOY_OUTCOME=$([ "$code" = 0 ] && echo success || echo failure) \
+      DEPLOY_STATE=$state_file bash "$package_dir/bin/notify" || true
+  fi
+  if [ "$own_state" = 1 ]; then
+    rm -f "$state_file"
+  fi
+  exit "$code"
+}
+
+trap on_exit EXIT
+
+[ -n "$environment" ] || fail "DEPLOY_ENVIRONMENT is not set."
+command -v jq >/dev/null 2>&1 || fail "jq is missing."
+
+resolve_ref
+load_config
+load_settings
+check_ref
+
+say "Releasing $repository at $ref_name (${sha:0:7}) to $environment."
+say "Decoupled: $([ "$decoupled" = 1 ] && echo "yes, app in $app_dir/" || echo no)."
+say "The servers fetch with: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "a token" || echo "their deploy keys")."
+
+if [ "$dry_run" != 1 ]; then
+  if [ -n "${DEPLOY_SSH_KEY:-}" ]; then
+    eval "$(ssh-agent -s)" >/dev/null
+    agent_started=1
+    printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -q -t 21600 - 2>/dev/null ||
+      fail "The SSH key could not be loaded: check the secret's content."
+  fi
+  ssh_options=(
+    -o BatchMode=yes
+    -o ForwardAgent=no
+    -o StrictHostKeyChecking=yes
+    -o "UserKnownHostsFile=$workdir/known_hosts"
+    -o ConnectTimeout=20
+    -o ServerAliveInterval=30
+  )
+fi
+
+for website in "${drupal_sites[@]}"; do
+  release "$website" drupal
+done
+for website in ${app_sites[@]+"${app_sites[@]}"}; do
+  release "$website" app
+done
+
+while IFS= read -r url; do
+  if [ -n "$url" ]; then
+    check_url "$url"
+  fi
+done < <(jq -r --arg decoupled "$decoupled" '.drupal[].url // empty, (if $decoupled == "1" then .app[]?.url // empty else empty end)' <<<"$config_env")
+
+state_set failed_at ""
+say ""
+say "Released $ref_name (${sha:0:7}) to $environment."
