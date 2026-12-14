@@ -56,7 +56,11 @@ The release changes no tracked file: what differs per environment comes
 from the environment (settings that read environment variables, Config
 Split), and files such as `robots.txt` come from the Composer scaffold. A
 tracked file that changes on the server (a committed build, a file edited
-by hand) stops the next release.
+by hand) stops the next release. The checkout leaves files that git does
+not track where they are, such as `settings.local.php`, keys or the files
+visitors upload into an ignored folder (turbo-next's `keys/` and
+`private/`); Composer still renews its own (`vendor/`, contributed
+modules, scaffold files).
 
 A release that stopped after it began to change the checkout is taken up by
 the next one, which forces its checkout (files that git does not track
@@ -111,8 +115,9 @@ releases off one website.
    | `DEPLOY_APP_PRIVATE_KEY` | secret | Private key of that App |
 
 4. On each website: the public SSH key in `~/.ssh/authorized_keys`, and the
-   environment values the project reads (for example in the hoster's control
-   panel). On a Drupal website, a `settings.local.php` with the database and
+   environment values the project reads, where both the web server's PHP
+   and the login shell that a release runs Drush in see them (for example
+   in the hoster's control panel). On a Drupal website, a `settings.local.php` with the database and
    the hash salt, if the project's `settings.php` reads them from there,
    readable by the website's user only (`chmod 600`, where PHP runs as that
    user, as on OpsOne; else `640` with the web server's group). A
