@@ -10,8 +10,8 @@ workflows that each project carried.
 The action runs on GitHub Actions in the project's checkout. It reads the
 project's `deploy.yml` and checks every setting, the tag rule and the files
 the release needs from the project (the app folder, the routing file, the
-theme folder, the targets of links, a host key for every server) before it
-connects anywhere. Then it sends the release scripts in `server/` over SSH
+theme folder, the targets of links, the cron jobs, a host key for every
+server) before it connects anywhere. Then it sends the release scripts in `server/` over SSH
 to each website of the environment and checks the addresses. Its last step
 posts to Slack, also after a failed step or a cancel.
 
@@ -22,7 +22,8 @@ On each Drupal website, in the checkout in the website's home:
    puts its own (also ignored ones, such as a `settings.php` that the former
    release scripts wrote and that the commit now adds, or a link where the
    commit needs a folder), if Drush cannot reach the database of a site
-   that a release has seen installed, or, decoupled, if the web root leads
+   that a release has seen installed, if the project has cron jobs and
+   the crontab cannot take them, or, decoupled, if the web root leads
    into the checkout, is no folder or has a `.htaccess` that no release
    wrote. A new checkout takes every commit
    until a release sees Drupal installed. Three cases go on, and the
@@ -49,8 +50,9 @@ On each Drupal website, in the checkout in the website's home:
    a first release before Drupal is installed, which leave the site folder
    writable for the settings and the installer until the next release),
    maintenance mode off
-   (also when a failed release left it on), `drush cache:rebuild`, old dumps
-   removed.
+   (also when a failed release left it on), `drush cache:rebuild`, the
+   jobs of `conf/crontab` in the website's crontab (see
+   [Cron jobs](#cron-jobs)), old dumps removed.
 
 The release changes no tracked file: what differs per environment comes
 from the environment (settings that read environment variables, Config
@@ -214,6 +216,44 @@ are plain and relative: names of letters, digits, `.`, `_` and `-`, joined
 by `/`; no leading or trailing `/`, no `.` or `..` as a name. The environments `stage`,
 `integration` and `production` are the ones the example workflow knows.
 
+## Cron jobs
+
+A project that has `conf/crontab` gets its jobs into the crontab of each
+Drupal website, written anew by every release:
+
+```
+# Drupal's cron.
+*/5 * * * * drush cron
+# A queue of its own, every minute.
+* * * * * drush queue:run example_queue --time-limit=30
+```
+
+Each line holds five time fields (or `@hourly`, `@daily`, …) and a command,
+as in a crontab; comments and empty lines are left out. A time field takes
+numbers in its range with `-`, `/` and commas, or a name such as `jan` or
+`mon` alone. A job runs in the checkout, in a login shell (environment
+values set for it reach Drush, as in a release), with `vendor/bin` in
+`PATH`. A job that starts while a release changes the checkout does
+nothing, also after a release that failed, until one finishes. Its output
+comes out only when it fails, with its exit code, so that cron's mail or
+the hoster's log carries failures alone. Refused: a line that sets a
+variable (it would apply to the lines after it, also to lines that are
+not the project's), a `%` that cron would turn into a new line (write
+`\%`), and a command longer than 500 characters, each `'` counted four
+times (put it into a script of the project).
+
+The release checks before the checkout that it can write the crontab, and
+writes it once the site is out of maintenance mode. Should `crontab`
+refuse it then, the release fails with the site online, and the jobs do
+nothing until a release finishes.
+
+The jobs stand between two marks that name the checkout, `# BEGIN
+helga-agentur/deploy: ~/<path>, …` and `# END helga-agentur/deploy:
+~/<path>`; every other line of the crontab stays, such as the hoster's own
+lines. When the project removes its jobs, the next release removes the
+marked lines. A job that the crontab has outside the marks (Drupal's cron
+set up by hand or by the hoster) runs in addition: remove it.
+
 ## OpsOne Managed Server
 
 What a turbo-next project needs there, measured on 2026-12-14:
@@ -228,6 +268,14 @@ What a turbo-next project needs there, measured on 2026-12-14:
   only after a reload: add
   `sudo /usr/sbin/service php85-$(id -un) reload` to `commands` (the number
   is the website's PHP version).
+- Cron: the crontab starts with a `SHELL=` line, a wrapper that sends the
+  jobs' output to syslog (`grep 'CRON \[<website>\]' /var/log/syslog`);
+  it stays. The wrapper evaluates each job once more: runs of spaces
+  inside quotes become one, and a word with `*` may turn into file names,
+  so keep a job's command simple or put it into a script. A website of an
+  application type such as Drupal comes with cron jobs of its own,
+  according to OpsOne's documentation: remove the one for Drupal's cron
+  with `crontab -e`, or it runs twice.
 - A website of type PHP has no Node.js: a theme build there needs `"nvm": true`
   in the website's Custom JSON.
 - The firewall needs the rule of turbo-next's
@@ -294,6 +342,8 @@ Check that the site runs without `require-dev` first, or set
 
 `bash test/dry-run.sh` checks config reading, the decoupled detection, the
 tag rule and the values for the servers without connecting anywhere.
+`bash test/crontab.sh` checks the cron jobs step with a stand-in `crontab`,
+and runs the written jobs as cron does.
 
 ## License
 

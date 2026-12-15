@@ -127,6 +127,99 @@ new_checkout() {
   rmdir "$tmp"
 }
 
+# $1 quoted for sh: in single quotes, each ' as '\''. The two in variables:
+# bash versions read quotes inside ${1//…} differently.
+sh_quote() {
+  local quote="'" escaped="'\\''"
+  printf "'%s'" "${1//$quote/$escaped}"
+}
+
+# The command $1 of a job as cron runs it: in the checkout, in a login shell
+# (the environment values of its profile reach it), with vendor/bin in PATH,
+# like the release's commands. A job that starts while a release changes the
+# checkout does nothing. Its output comes out only when it fails, so that
+# cron's mail or log carries failures alone. The script's words hold no [ or
+# * and match no file name: a hoster's cron shell may split the line and
+# evaluate it again.
+cron_command() {
+  local script='cd "$1" || exit; test -e .git/deploy-unfinished && exit 0; PATH="$1/vendor/bin:$PATH"; output=$(eval "$2" 2>&1) && exit 0; code=$?; echo "$output"; echo "Exit code $code: $2"; exit "$code"'
+  printf 'bash -lc %s cron %s %s' "$(sh_quote "$script")" "$(sh_quote "$HOME/$DEPLOY_PATH")" "$(sh_quote "$1")"
+}
+
+# Prints this user's crontab; nothing when there is none. Fails when it
+# cannot be read.
+read_crontab() {
+  local errors="$HOME/.deploy/crontab-errors" code=0
+  crontab -l 2>"$errors" || code=$?
+  if [ "$code" != 0 ] && ! grep -qi 'no crontab' "$errors"; then
+    cat "$errors" >&2
+    rm -f "$errors"
+    return 1
+  fi
+  rm -f "$errors"
+}
+
+# Reads this user's crontab for the jobs of conf/crontab (DEPLOY_CRON, read
+# by bin/deploy). Sets $cron_current to the crontab, $cron_kept to it
+# without the lines between this checkout's marks, and $cron_work to 1 when
+# there is something to write: jobs, or marked lines to remove. A project
+# that never had jobs leaves the crontab untouched. Fails, with $1 at the
+# end of the message, when the jobs cannot be written.
+cron_read() {
+  local begin="# BEGIN helga-agentur/deploy: ~/$DEPLOY_PATH,"
+  local end="# END helga-agentur/deploy: ~/$DEPLOY_PATH"
+  cron_current="" cron_kept="" cron_work=0
+  if [ -n "$DEPLOY_CRON" ]; then
+    command -v crontab >/dev/null 2>&1 || fail "conf/crontab has jobs, but this server has no crontab command. $1"
+    cron_current=$(read_crontab) || fail "The crontab could not be read. $1"
+  else
+    command -v crontab >/dev/null 2>&1 || return 0
+    cron_current=$(read_crontab 2>/dev/null) || return 0
+  fi
+  # A start mark without its end would take the lines after it along.
+  cron_kept=$(awk -v begin="$begin" -v end="$end" '
+    index($0, begin) == 1 { if (inside) { exit 2 } inside = 1; next }
+    inside && $0 == end { inside = 0; next }
+    !inside { print }
+    END { if (inside) { exit 2 } }' <<<"$cron_current") ||
+    fail "The crontab has a line \"$begin …\" without its end \"$end\": put it in order with crontab -e. $1"
+  if [ -n "$DEPLOY_CRON" ] || [ "$cron_kept" != "$cron_current" ]; then
+    cron_work=1
+  fi
+}
+
+# Writes the jobs of conf/crontab into this user's crontab, between two
+# marks of this checkout. The rest of the crontab stays as it is, such as a
+# SHELL line of the hoster and the jobs of another checkout. Without jobs,
+# the marked lines go.
+cron_jobs() {
+  local new schedule command file="$HOME/.deploy/crontab"
+  local cron_current cron_kept cron_work
+  cron_read "The crontab is as it was."
+  [ "$cron_work" = 1 ] || return 0
+  step "Cron jobs"
+  new=$cron_kept
+  if [ -n "$DEPLOY_CRON" ]; then
+    new+="${new:+$'\n'}# BEGIN helga-agentur/deploy: ~/$DEPLOY_PATH, from conf/crontab; each release overwrites these lines."$'\n'
+    while IFS=$'\t' read -r schedule command; do
+      [ -n "$schedule" ] || continue
+      new+="$schedule $(cron_command "$command")"$'\n'
+      echo "$schedule $command"
+    done <<<"$DEPLOY_CRON"
+    new+="# END helga-agentur/deploy: ~/$DEPLOY_PATH"
+  else
+    echo "conf/crontab has no jobs any more: its lines leave the crontab."
+  fi
+  if [ "$new" = "$cron_current" ]; then
+    echo "The crontab holds these jobs already."
+    return
+  fi
+  printf '%s\n' "$new" >"$file"
+  crontab "$file" || fail "crontab refused the new jobs; the crontab is as it was."
+  rm -f "$file"
+  echo "The crontab of $(id -un) is written."
+}
+
 # Stops when files that git does not know are where the commit puts its own:
 # untracked and ignored ones (such as a settings.php that the former release
 # scripts wrote), or a file or link where the commit needs a folder. git
@@ -277,6 +370,11 @@ main() {
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/cms" ] && [ ! -L "$HOME/$DEPLOY_WEBROOT/cms" ]; then
     fail "~/$DEPLOY_WEBROOT/cms exists and is not a link: move it away. Nothing was changed."
   fi
+
+  # Whether the cron jobs can be written at the end; they are written once
+  # the site is out of maintenance mode.
+  local cron_current cron_kept cron_work
+  cron_read "Nothing was changed."
 
   if drupal_installed; then
     installed=1
@@ -445,6 +543,8 @@ main() {
   fi
   step "Cache rebuild"
   drush cache:rebuild
+
+  cron_jobs
 
   step "Old dumps"
   if [ "$unfinished" = 1 ]; then

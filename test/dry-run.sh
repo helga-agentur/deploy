@@ -648,6 +648,61 @@ environments:
 out=$(run "$anchors" list branch main)
 expect "a merge list of anchors is read" "$out" 'DEPLOY_PATH=project'
 
+cron=$(project cron '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    drupal: [ { host: h, user: d, path: project } ]')
+printf '%s\n' '# Comments and empty lines stay out.' '' \
+  '*/5  *	* * *  drush cron' '@hourly drush php:eval '\''echo "it\x27s 100\%";'\''' \
+  '0,30 2-4/2 1-31 JAN mon bin/nightly --flag' >"$cron/conf/crontab"
+out=$(run "$cron" stage branch main)
+expect "cron: jobs counted" "$out" '^Cron jobs from conf/crontab: 3\.$'
+expect "cron: fields joined by one space, a tab before the command" "$out" \
+  "^export DEPLOY_CRON=\\$'\\*/5 \\* \\* \\* \\*\\\\tdrush cron\\\\n@hourly\\\\tdrush php:eval"
+expect "cron: @hourly and the quotes of a command" "$out" "\\\\n@hourly\\\\tdrush php:eval \\\\'echo \"it"
+expect "cron: lists, ranges, steps and names" "$out" '0,30 2-4/2 1-31 JAN mon\\tbin/nightly --flag'
+expect_not "cron: no comment sent" "$out" 'Comments and empty lines'
+: >"$cron/conf/crontab"
+out=$(run "$cron" stage branch main)
+expect "cron: an empty conf/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
+expect_not "cron: no count without jobs" "$out" 'Cron jobs from'
+rm "$cron/conf/crontab"
+out=$(run "$cron" stage branch main)
+expect "cron: no conf/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
+for refused in \
+  "MAILTO=someone|line 1: a variable applies to the lines after it" \
+  "* * * * drush cron|line 1: \"drush\" is no day of the week" \
+  "drush cron|line 1: a job needs five time fields" \
+  "*/5 * * * * date +%s|line 1: cron turns a % into a new line" \
+  "* * * * * date +\\\\%s|line 1: cron turns a % into a new line" \
+  "60 * * * * x|line 1: \"60\" is no minute" \
+  "* 24 * * * x|line 1: \"24\" is no hour" \
+  "* * 0 * * x|line 1: \"0\" is no day of the month" \
+  "* * * 13 * x|line 1: \"13\" is no month" \
+  "* * * * 8 x|line 1: \"8\" is no day of the week" \
+  "*/0 * * * * x|line 1: \"\*/0\" is no minute" \
+  "5-1 * * * * x|line 1: \"5-1\" is no minute" \
+  "5/10 * * * * x|line 1: \"5/10\" is no minute" \
+  "1, * * * * x|line 1: \"1,\" is no minute" \
+  "* * * * mon-fri x|line 1: \"mon-fri\" is no day of the week" \
+  "* * * mon * x|line 1: \"mon\" is no month" \
+  "60x * * * * drush cron|line 1: \"60x\" is no minute"; do
+  printf '%s\n' "${refused%%|*}" >"$cron/conf/crontab"
+  out=$(run "$cron" stage branch main)
+  expect "cron: refuses ${refused%%|*}" "$out" "conf/crontab, ${refused#*|}"
+done
+printf '* * * * * echo %0600d\n' 0 >"$cron/conf/crontab"
+out=$(run "$cron" stage branch main)
+expect "cron: refuses a long command" "$out" 'line 1: the command is longer than 500 characters'
+# 150 quotes in 300 characters: 750 once quoted.
+printf "* * * * * echo %0150d%s\n" 0 "$(printf "'%.0s" $(seq 150))" >"$cron/conf/crontab"
+out=$(run "$cron" stage branch main)
+expect "cron: counts a quote four times" "$out" "line 1: the command is longer than 500 characters \\(a ' counts four\\)"
+printf '%s\n' '* * * * * echo 100\%' >"$cron/conf/crontab"
+out=$(run "$cron" stage branch main)
+expect "cron: an escaped % passes" "$out" '^Cron jobs from conf/crontab: 1\.$'
+
 # Ruby (YAML 1.1) would read 010 as 8, yq (YAML 1.2) as 10.
 if ! command -v yq >/dev/null 2>&1; then
   octal=$(project octal '

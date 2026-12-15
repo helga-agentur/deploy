@@ -185,6 +185,98 @@ check_website() {
   fi
 }
 
+# Whether $1 is the time field number $2 (0 minute, 1 hour, 2 day of month,
+# 3 month, 4 day of week): numbers in its range, ranges, lists and steps, or
+# a month's or weekday's name alone (cron's manual allows no ranges or lists
+# of names).
+cron_field() {
+  local field=$1 low high names="" item number='[0-9]{1,2}' lower
+  case "$2" in
+    0) low=0 high=59 ;;
+    1) low=0 high=23 ;;
+    2) low=1 high=31 ;;
+    3) low=1 high=12 names=,jan,feb,mar,apr,may,jun,jul,aug,sep,oct,nov,dec, ;;
+    4) low=0 high=7 names=,sun,mon,tue,wed,thu,fri,sat, ;;
+  esac
+  lower=$(tr '[:upper:]' '[:lower:]' <<<"$field")
+  if [ -n "$names" ] && [[ $field =~ ^[A-Za-z]{3}$ ]] && [[ $names == *",$lower,"* ]]; then
+    return 0
+  fi
+  item="(\\*(/$number)?|$number(-$number(/$number)?)?)"
+  [[ $field =~ ^$item(,$item)*$ ]] || return 1
+  local -a items
+  local from to step
+  IFS=, read -r -a items <<<"$field"
+  for item in "${items[@]}"; do
+    from="" to="" step=""
+    if [[ $item == */* ]]; then
+      step=${item#*/}
+      item=${item%/*}
+    fi
+    if [ "$item" != "*" ]; then
+      from=${item%-*}
+      to=${item#*-}
+    fi
+    if [ -n "$step" ] && [ $((10#$step)) -lt 1 ]; then
+      return 1
+    fi
+    if [ -n "$from" ] && { [ $((10#$from)) -lt "$low" ] || [ $((10#$to)) -gt "$high" ] || [ $((10#$to)) -lt $((10#$from)) ]; }; then
+      return 1
+    fi
+  done
+}
+
+# Sets $cron_jobs from the jobs of conf/crontab in the commit: one line per
+# job, its time fields, a tab, its command. Refuses what cron would read
+# otherwise than meant.
+read_cron_jobs() {
+  local line number=0 schedule command index quoted
+  local quote="'" escaped="'\\''"
+  local -a fields
+  # The two kinds of time fields exclude each other: bash's regex takes the
+  # longest match of an alternative, not the first.
+  local job='^[[:space:]]*(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|[^@[:space:]][^[:space:]]*([[:space:]]+[^[:space:]]+){4})[[:space:]]+([^[:space:]].*)$'
+  local variable='^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*='
+  # A % after an even number of backslashes, none included.
+  local percent='(^|[^\])(\\\\)*%'
+  cron_jobs=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    number=$((number + 1))
+    line=${line%$'\r'}
+    if [[ $line =~ ^[[:space:]]*(#|$) ]]; then
+      continue
+    fi
+    if [[ $line =~ $variable ]]; then
+      fail "conf/crontab, line $number: a variable applies to the lines after it in the website's crontab, also to lines that are not the project's. The jobs run in a login shell: set environment values in its profile."
+    fi
+    [[ $line =~ $job ]] ||
+      fail "conf/crontab, line $number: a job needs five time fields (or @hourly, @daily, …) and a command."
+    schedule=${BASH_REMATCH[1]}
+    command=${BASH_REMATCH[4]}
+    if [[ $schedule != @* ]]; then
+      # read, not a loop over $schedule: the shell would expand a * to the
+      # names of files.
+      read -r -a fields <<<"$schedule"
+      for index in 0 1 2 3 4; do
+        cron_field "${fields[$index]}" "$index" ||
+          fail "conf/crontab, line $number: \"${fields[$index]}\" is no $(cut -d, -f$((index + 1)) <<<"minute,hour,day of the month,month,day of the week") (numbers in its range, with -, / and commas, or a name such as jan or mon alone)."
+      done
+      schedule="${fields[*]}"
+    fi
+    if [[ $command =~ $percent ]]; then
+      fail "conf/crontab, line $number: cron turns a % into a new line; write \\%."
+    fi
+    # Cron cuts long lines, and the server adds its own part to each, with
+    # each ' of the command as '\''. The two in variables: bash versions
+    # read quotes inside ${command//…} differently.
+    quoted=${command//$quote/$escaped}
+    [ "${#quoted}" -le 500 ] ||
+      fail "conf/crontab, line $number: the command is longer than 500 characters (a ' counts four); put it into a script of the project."
+    cron_jobs+="$schedule"$'\t'"$command"$'\n'
+  done < <(commit_file conf/crontab)
+  cron_jobs=${cron_jobs%$'\n'}
+}
+
 # Reads and checks every setting, and what the release needs from the
 # project, before anything connects anywhere.
 load_settings() {
@@ -293,6 +385,10 @@ load_settings() {
       fail "theme_script in $config_file: $theme/package.json has no script \"$theme_script\"."
   fi
   get_setting commands commands ""
+  cron_jobs=""
+  if in_commit conf/crontab; then
+    read_cron_jobs
+  fi
 
   jq -e '(.slack // {}) | type == "object" and ((.channel // "") | type == "string")
     and ((.notify // []) | type == "array" and all(.[]; type == "string"))' <<<"$config" >/dev/null ||
@@ -377,6 +473,7 @@ build_env() {
     add_env DEPLOY_THEME "$theme"
     add_env DEPLOY_THEME_SCRIPT "$theme_script"
     add_env DEPLOY_COMMANDS "$commands"
+    add_env DEPLOY_CRON "$cron_jobs"
   else
     value=$(jq -r '.port | floor | tostring' <<<"$website")
     add_env DEPLOY_APP_PORT "$value"
@@ -501,6 +598,9 @@ check_ref
 say "Releasing $repository at $ref_name (${sha:0:7}) to $environment."
 say "Decoupled: $([ "$decoupled" = 1 ] && echo "yes, app in $app_dir/" || echo no)."
 say "The servers fetch with: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "a token" || echo "their deploy keys")."
+if [ -n "$cron_jobs" ]; then
+  say "Cron jobs from conf/crontab: $(wc -l <<<"$cron_jobs" | tr -d ' ')."
+fi
 
 if [ "$dry_run" != 1 ]; then
   if [ -n "${DEPLOY_SSH_KEY:-}" ]; then
