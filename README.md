@@ -100,7 +100,7 @@ releases off one website.
    `.github/workflows/release.yml`. It releases stage on a push to `main`,
    integration on a published pre-release, and production when started by
    hand on a stable tag `vX.Y.Z`. A tag can be moved by whoever may push to
-   this repository: pin a commit (`helga-agentur/deploy@<sha> # v0.1.0`)
+   this repository: pin a commit (`helga-agentur/deploy@<sha> # v0.2.0`)
    for a fixed version.
 2. Write `deploy.yml` in the project's root: start from
    [examples/deploy.yml](examples/deploy.yml) or, for turbo-next,
