@@ -104,13 +104,13 @@ out=$(run "$plain" production tag v1.2.3)
 expect "production: maintenance by default" "$out" '^export DEPLOY_MAINTENANCE=1$'
 expect "production: two dumps" "$out" '^export DEPLOY_DUMPS_KEEP=2$'
 expect "production: default path" "$out" '^export DEPLOY_PATH=web$'
-expect "production: Slack" "$out" 'Would post to Slack channel C1: :white_check_mark: \*SUCCESS:\* Release production of example/site, v1\.2\.3 \(0123456\)'
+expect "production: Slack" "$out" 'Would post to Slack channel C1: :white_check_mark: \*SUCCESS:\* Deploy of example/site, v1\.2\.3 \(0123456\), to production'
 
 out=$(run "$plain" production branch main)
 expect "production refuses a branch" "$out" 'production takes a stable tag'
 out=$(run "$plain" production tag v1.2.3-rc.1)
 expect "production refuses a pre-release" "$out" 'production takes a stable tag'
-expect "a refused release reports to Slack" "$out" 'Would post to Slack channel C1: :x: \*FAILURE:\*'
+expect "a refused deploy reports to Slack" "$out" 'Would post to Slack channel C1: :x: \*FAILURE:\*'
 expect "the reason goes to Slack" "$out" '^production takes a stable tag such as v1\.2\.3, not tag v1\.2\.3-rc\.1\.$'
 out=$(run "$plain" integration tag v1.2.3-rc.1)
 expect "integration missing in config" "$out" 'has no environment "integration"'
@@ -145,7 +145,7 @@ expect "integration: Slack by default" "$out" 'Would post to Slack channel C2'
 sed -i.bak 's/^slack:.*$/decoupled: false/' "$decoupled/deploy.yml"
 out=$(run "$decoupled" integration tag v0.1.0)
 expect "decoupled: switched off in config" "$out" '^Decoupled: no\.$'
-expect_not "decoupled off: no app release" "$out" ': app$'
+expect_not "decoupled off: no app deploy" "$out" ': app$'
 
 rm "$decoupled/composer.lock"
 sed -i.bak 's/^decoupled: false$/decoupled: auto/' "$decoupled/deploy.yml"
@@ -168,7 +168,7 @@ environments:
   production:
     drupal: [ { host: h, user: s } ]')
 out=$(run "$bad" production tag v1.0.0)
-expect "a wrong boolean stops the release" "$out" 'maintenance in deploy.yml must be true or false'
+expect "a wrong boolean stops the deploy" "$out" 'maintenance in deploy.yml must be true or false'
 expect_not "a wrong boolean sends nothing" "$out" '== s@h'
 
 sed -i.bak 's/^maintenance: ture$/decoupled: maybe/' "$bad/deploy.yml"
@@ -221,7 +221,7 @@ notify() {
     DEPLOY_STATE=${4:-} bash "$package_dir/bin/notify" 2>&1) || true
 }
 out=$(notify production cancelled)
-expect "notify: cancel" "$out" ':warning: \*CANCELLED:\* Release production of example/site, v1\.2\.3'
+expect "notify: cancel" "$out" ':warning: \*CANCELLED:\* Deploy of example/site, v1\.2\.3 \(0123456\), to production'
 expect "notify: links" "$out" 'actions/runs/42\|Run log> · <https://github.com/example/site/releases/tag/v1\.2\.3\|Release notes>'
 out=$(notify production skipped failure)
 expect "notify: token step failed" "$out" 'The GitHub token could not be created'
@@ -232,7 +232,7 @@ expect "notify: error text" "$out" '^Your requirements could not be resolved\.$'
 out=$(notify stage failure)
 expect_not "notify: stage is not listed" "$out" 'Would post'
 
-# Every website is checked before the first one is released.
+# Every website is checked before the first one is deployed.
 late=$(project late-errors '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
@@ -247,13 +247,13 @@ environments:
     drupal: "h"')
 out=$(run "$late" stage branch main)
 expect "a bad second host stops before the first website" "$out" 'has no valid host or user'
-expect_not "a bad second host releases nothing" "$out" '^== '
+expect_not "a bad second host deploys nothing" "$out" '^== '
 out=$(run "$late" integration tag v1.0.0-rc.1)
 expect "an app without restart stops before Drupal" "$out" 'has no restart command'
-expect_not "an app without restart releases nothing" "$out" '^== '
+expect_not "an app without restart deploys nothing" "$out" '^== '
 out=$(run "$late" production tag v1.0.0)
 expect "drupal that is no list is refused" "$out" 'drupal of production in deploy.yml must be a list of websites'
-expect_not "drupal that is no list never succeeds" "$out" '^Released'
+expect_not "drupal that is no list never succeeds" "$out" '^Deployed'
 
 ports=$(project app-ports '
 known_hosts: ["h ssh-ed25519 AAAA"]

@@ -1,10 +1,10 @@
-# Helpers shared by the release scripts. bin/deploy sends this file to the
+# Helpers shared by the deploy scripts. bin/deploy sends this file to the
 # server in front of drupal.sh or app.sh, after the DEPLOY_* variables. The
 # tokens DEPLOY_GITHUB_TOKEN (fetches the project) and DEPLOY_COMPOSER_TOKEN
 # (private Composer packages) come as shell variables without export: only
 # with_git_token and with_composer_token hand them on.
 
-# Stops the release with a message that GitHub shows as an error.
+# Stops the deploy with a message that GitHub shows as an error.
 fail() {
   echo "::error::$*"
   DEPLOY_REPORTED=1
@@ -12,7 +12,7 @@ fail() {
 }
 
 # Starts a new step: a foldable group in the GitHub log. bin/deploy names the
-# last step that started when a release fails.
+# last step that started when a deploy fails.
 step() {
   if [ -n "${DEPLOY_STEP:-}" ]; then
     echo "::endgroup::"
@@ -23,7 +23,7 @@ step() {
 
 # The EXIT trap of main. Runs the script's own after_release when it has
 # one, and names the step when a command (composer, drush, npm) ended the
-# release with an error that fail did not report. An ERR trap would miss
+# deploy with an error that fail did not report. An ERR trap would miss
 # failures inside functions.
 on_exit() {
   local code=$?
@@ -39,14 +39,14 @@ on_exit() {
   fi
 }
 
-# Keeps a second release on the same website from running at the same time.
+# Keeps a second deploy on the same website from running at the same time.
 # The lock lives in ~/.deploy, which only this user can enter: another user
 # of the server cannot hold it.
 lock() {
   mkdir -p "$HOME/.deploy"
   chmod 700 "$HOME/.deploy"
   exec 9>"$HOME/.deploy/lock"
-  flock -n 9 || fail "Another release runs on this website."
+  flock -n 9 || fail "Another deploy runs on this website."
 }
 
 # The address git fetches from: GitHub over HTTPS with a token, otherwise
@@ -81,7 +81,7 @@ with_git_token() {
 }
 
 # Runs Composer with a GitHub token in COMPOSER_AUTH, next to what the
-# server has there: the package token when the release has one, else the
+# server has there: the package token when the deploy has one, else the
 # project token, but only when the server has no GitHub token of its own
 # for Composer (in COMPOSER_AUTH, the checkout's or Composer's global
 # auth.json; COMPOSER_AUTH would win against both). Composer's

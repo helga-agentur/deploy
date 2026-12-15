@@ -1,13 +1,13 @@
-# Release of a Drupal website. Runs on the server as the website's user:
+# Deploy of a Drupal website. Runs on the server as the website's user:
 # bin/deploy sends it after common.sh and the DEPLOY_* variables, and calls
 # main. Everything stays inside functions so that bash has read the whole
 # script before a command could read from the same input.
 #
-# The checkout is updated in place. A failed release leaves the site in
+# The checkout is updated in place. A failed deploy leaves the site in
 # maintenance mode (where that is on) and names the failed step. Two marks in
 # .git/ remember what a run cannot see from the files:
-#   deploy-new         cloned by a release, Drupal not installed yet
-#   deploy-unfinished  a release began to change the checkout and did not
+#   deploy-new         cloned by a deploy, Drupal not installed yet
+#   deploy-unfinished  a deploy began to change the checkout and did not
 #                      finish: the next one forces its checkout
 
 drush() {
@@ -16,7 +16,7 @@ drush() {
 
 # Drupal write-protects each site folder (a folder of sites/ with a
 # settings.php) and its settings files. git and Composer write there during
-# a release, so the release lifts the protection for that time, like
+# a deploy, so the deploy lifts the protection for that time, like
 # "chmod u+w" before and "chmod a-w" after, and sets it again also when it
 # stops with an error. $1 is u+w or a-w.
 site_permissions() {
@@ -42,7 +42,7 @@ site_permissions() {
   done
 }
 
-# Runs when the release ends, also after an error (see on_exit).
+# Runs when the deploy ends, also after an error (see on_exit).
 after_release() {
   if [ "${DEPLOY_UNPROTECTED:-0}" = 1 ]; then
     site_permissions a-w
@@ -136,7 +136,7 @@ sh_quote() {
 
 # The command $1 of a job as cron runs it: in the checkout, in a login shell
 # (the environment values of its profile reach it), with vendor/bin in PATH,
-# like the release's commands. A job that starts while a release changes the
+# like the deploy's commands. A job that starts while a deploy changes the
 # checkout does nothing. Its output comes out only when it fails, so that
 # cron's mail or log carries failures alone. The script's words hold no [ or
 # * and match no file name: a hoster's cron shell may split the line and
@@ -200,7 +200,7 @@ cron_jobs() {
   step "Cron jobs"
   new=$cron_kept
   if [ -n "$DEPLOY_CRON" ]; then
-    new+="${new:+$'\n'}# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH, from conf/crontab; each release overwrites these lines."$'\n'
+    new+="${new:+$'\n'}# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH, from conf/crontab; each deploy overwrites these lines."$'\n'
     while IFS=$'\t' read -r schedule command; do
       [ -n "$schedule" ] || continue
       new+="$schedule $(cron_command "$command")"$'\n'
@@ -221,7 +221,7 @@ cron_jobs() {
 }
 
 # Stops when files that git does not know are where the commit puts its own:
-# untracked and ignored ones (such as a settings.php that the former release
+# untracked and ignored ones (such as a settings.php that the former deploy
 # scripts wrote), or a file or link where the commit needs a folder. git
 # would replace them without asking. Compared with the index, so what an
 # unfinished checkout wrote does not count. $1 = 1: the checkout is forced,
@@ -231,7 +231,7 @@ files_in_way() {
   local -a steps
   local -A seen=() below_link=() reported=()
   git diff --cached -z --name-only --no-renames --diff-filter=D "$DEPLOY_SHA" >"$list" ||
-    fail "git cannot compare the checkout with $short. This release changed nothing."
+    fail "git cannot compare the checkout with $short. This deploy changed nothing."
   while IFS= read -r -d '' file; do
     # The folders on the way first. Below a link that git tracks and the
     # commit turns into a folder, git replaces the link: nothing is in the
@@ -273,10 +273,10 @@ files_in_way() {
     fi
   done <"$list"
   # Where a folder replaced a file or link that git tracks, or a file or
-  # link replaced a folder that git tracks (an unfinished release skips the
+  # link replaced a folder that git tracks (an unfinished deploy skips the
   # check for local changes), a forced checkout would remove what git does
   # not track.
-  git diff-files -z --name-only >"$list" || fail "git cannot compare the checkout with $short. This release changed nothing."
+  git diff-files -z --name-only >"$list" || fail "git cannot compare the checkout with $short. This deploy changed nothing."
   while IFS= read -r -d '' file; do
     if [[ $file == */* ]] && git cat-file -e "$DEPLOY_SHA:$file" 2>/dev/null; then
       part=""
@@ -301,7 +301,7 @@ files_in_way() {
   rm -f "$list"
   if [ -n "$in_way" ]; then
     printf '%s' "$in_way" | head -n 20 || true
-    fail "Files that git does not track are where $short puts its own: move them away (secrets belong in settings.local.php). This release changed nothing."
+    fail "Files that git does not track are where $short puts its own: move them away (secrets belong in settings.local.php). This deploy changed nothing."
   fi
 }
 
@@ -343,7 +343,7 @@ main() {
   # The upkeep that the fetch left out, without the token.
   git gc --auto --quiet 9>&- || true
   if [ "$unfinished" = 1 ] && [ ! -f .git/deploy-new ]; then
-    echo "The last release did not finish: its checkout is forced."
+    echo "The last deploy did not finish: its checkout is forced."
   fi
   files_in_way "$unfinished"
   # A site that gets its tracked settings.php now cannot reach its database
@@ -365,7 +365,7 @@ main() {
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/.htaccess" ] &&
     ! grep -qF "$routing_mark" "$HOME/$DEPLOY_WEBROOT/.htaccess"; then
-    fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a release: move it away (a password or other rules belong into conf/routing.htaccess or the hoster's settings). Nothing was changed."
+    fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a deploy: move it away (a password or other rules belong into conf/routing.htaccess or the hoster's settings). Nothing was changed."
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/cms" ] && [ ! -L "$HOME/$DEPLOY_WEBROOT/cms" ]; then
     fail "~/$DEPLOY_WEBROOT/cms exists and is not a link: move it away. Nothing was changed."
@@ -381,14 +381,14 @@ main() {
     rm -f .git/deploy-new
     before_changes
   elif [ "$unfinished" = 0 ] && [ ! -f .git/deploy-new ] && [ "$adds_settings" = 0 ]; then
-    # A release saw Drupal installed. When the database answers, or Drush
+    # A deploy saw Drupal installed. When the database answers, or Drush
     # itself does not run (a new PHP version, a broken vendor/), the code
-    # is broken and this release may hold the fix: it goes on, and its dump
+    # is broken and this commit may hold the fix: it goes on, and its dump
     # comes after Composer. Otherwise the database is down or the settings
-    # are wrong. (A new checkout takes every commit until a release sees
+    # are wrong. (A new checkout takes every commit until a deploy sees
     # Drupal installed: a fix may be needed to install it.)
     if database_answers || ! drush version >/dev/null 2>&1; then
-      echo "::warning::Drupal does not start with the code on the server. The release goes on; maintenance mode and the dump follow composer install."
+      echo "::warning::Drupal does not start with the code on the server. The deploy goes on; maintenance mode and the dump follow composer install."
     else
       fail "Drush cannot reach Drupal's database; run drush status on the server. Nothing was changed."
     fi
@@ -422,7 +422,7 @@ main() {
 
   if [ "$installed" = 0 ]; then
     if drupal_installed; then
-      # After a release that stopped halfway, the new code may reach the
+      # After a deploy that stopped halfway, the new code may reach the
       # database where the old one could not.
       installed=1
       rm -f .git/deploy-new
@@ -448,9 +448,9 @@ main() {
         fi
       fi
       if [ "$tables" = 0 ]; then
-        fail "Drupal is not installed in this environment yet, and its database is empty. Install it once (see the README of helga-agentur/drupal-deploy), then run the release again."
+        fail "Drupal is not installed in this environment yet, and its database is empty. Install it once (see the README of helga-agentur/drupal-deploy), then run the deploy again."
       fi
-      fail "Drush reaches no database here. A new site: put the database into settings.local.php and run the release again; it tells whether the database is empty and Drupal can be installed (see the README of helga-agentur/drupal-deploy). An installed one: check its database."
+      fail "Drush reaches no database here. A new site: put the database into settings.local.php and run the deploy again; it tells whether the database is empty and Drupal can be installed (see the README of helga-agentur/drupal-deploy). An installed one: check its database."
     else
       fail "Drupal does not start or cannot reach its database after composer install; run drush status on the server."
     fi
@@ -536,7 +536,7 @@ main() {
   site_permissions a-w
   DEPLOY_UNPROTECTED=0
 
-  # Also when an earlier, failed release turned it on.
+  # Also when an earlier, failed deploy turned it on.
   if [ "$DEPLOY_MAINTENANCE" = 1 ]; then
     step "Maintenance mode off"
     drush maint:set 0
@@ -549,8 +549,8 @@ main() {
   step "Old dumps"
   if [ "$unfinished" = 1 ]; then
     # Its dumps may hold a half-changed database: the dump from before the
-    # failed release has to stay.
-    echo "This release took up an unfinished one: every dump stays."
+    # failed deploy has to stay.
+    echo "This deploy took up an unfinished one: every dump stays."
   else
     local keep=$DEPLOY_DUMPS_KEEP dumps
     dumps=$(dumps_dir)
@@ -562,5 +562,5 @@ main() {
 
   rm -f .git/deploy-unfinished
   echo "::endgroup::"
-  echo "Released $DEPLOY_REF ($short) to ~/$DEPLOY_PATH."
+  echo "Deployed $DEPLOY_REF ($short) to ~/$DEPLOY_PATH."
 }

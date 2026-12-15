@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Posts the result of a release to the Slack channel of deploy.yml, for the
+# Posts the result of a deploy to the Slack channel of deploy.yml, for the
 # environments listed there. On GitHub Actions the action's last step runs
 # it, also after a failed step or a cancel; elsewhere bin/deploy runs it when
-# it ends. A message Slack refuses is a warning, never a failed release.
+# it ends. A message Slack refuses is a warning, never a failed deploy.
 #
 # Input, from environment variables:
-#   DEPLOY_ENVIRONMENT    environment of the release
+#   DEPLOY_ENVIRONMENT    environment of the deploy
 #   DEPLOY_CONFIG         config file, default deploy.yml
 #   DEPLOY_SLACK_TOKEN    Slack bot token; without it nothing is posted
 #   DEPLOY_OUTCOME        success, failure, cancelled or skipped
@@ -58,7 +58,7 @@ escape() {
   printf '%s' "$1" | LC_ALL=C sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
-text="$icon *$word:* Release $(escape "$environment") of $(escape "$repository"), $(escape "$ref_name") (${sha:0:7})"
+text="$icon *$word:* Deploy of $(escape "$repository"), $(escape "$ref_name") (${sha:0:7}), to $(escape "$environment")"
 if [ -n "${GITHUB_ACTOR:-}" ]; then
   text+=" by $(escape "$GITHUB_ACTOR")"
 fi

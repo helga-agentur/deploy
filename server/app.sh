@@ -1,11 +1,11 @@
-# Release of the decoupled app (Next.js) on its own website. Runs on the
+# Deploy of the decoupled app (Next.js) on its own website. Runs on the
 # server as the website's user: bin/deploy sends it after common.sh and the
 # DEPLOY_* variables, and calls main.
 #
-# Every release gets a new folder in releases/, built while the running
+# Every deploy gets a new folder in releases/, built while the running
 # release keeps serving: the build takes in what is in shared/ (such as
 # .env) at that time. Then the link "current" switches and the app restarts.
-# When the restart or the check fails, or the release stops after the
+# When the restart or the check fails, or the deploy stops after the
 # switch, "current" goes back to the former release.
 #
 #   ~/<path>/repository.git          bare copy of the repository
@@ -26,7 +26,7 @@ main() {
   [ -n "$DEPLOY_APP_PORT" ] || fail "deploy.yml names no port of the app."
   [ -n "$DEPLOY_APP_RESTART" ] || fail "deploy.yml names no restart command of the app."
 
-  # Only this user reads what the release writes: the app runs as this user.
+  # Only this user reads what the deploy writes: the app runs as this user.
   umask 077
   cd "$HOME"
   lock
@@ -69,7 +69,7 @@ main() {
     DEPLOY_PREVIOUS=$(readlink -f "$base/current")
   fi
   # A start file that does not start this path's releases (the hoster's
-  # sample, the former setup's, one for another path) is kept: a release
+  # sample, the former setup's, one for another path) is kept: a deploy
   # that fails puts it back.
   DEPLOY_KEPT_ENTRY=""
   if [ -e "$HOME/$DEPLOY_APP_ENTRY" ] &&
@@ -113,18 +113,18 @@ main() {
   prune_releases "$base" "$DEPLOY_RELEASES_KEEP"
 
   echo "::endgroup::"
-  echo "Released the app at $DEPLOY_REF ($short)."
+  echo "Deployed the app at $DEPLOY_REF ($short)."
 }
 
-# Runs when the release ends, also after an error (see on_exit): a release
+# Runs when the deploy ends, also after an error (see on_exit): a release
 # that was switched to but not confirmed gives way to the former one. It has
-# no mark, so the next release removes it.
+# no mark, so the next deploy removes it.
 after_release() {
   local back=""
   [ "${DEPLOY_SWITCHED:-0}" = 1 ] || return 0
   DEPLOY_SWITCHED=0
   if [ -n "${DEPLOY_KEPT_ENTRY:-}" ]; then
-    # The start file the daemon ran before this release.
+    # The start file the daemon ran before this deploy.
     cp -p "$DEPLOY_KEPT_ENTRY" "$HOME/$DEPLOY_APP_ENTRY"
     back="the former ~/$DEPLOY_APP_ENTRY"
   fi
@@ -253,7 +253,7 @@ write_launcher() {
   local entry=$1 current=$2
   mkdir -p "$(dirname "$entry")"
   cat >"$entry.new" <<JS
-// Written by helga-agentur/drupal-deploy on every release; changes are overwritten.
+// Written by helga-agentur/drupal-deploy on every deploy; changes are overwritten.
 // Starts the release that ${current} leads to.
 const fs = require('node:fs');
 const path = require('node:path');

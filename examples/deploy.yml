@@ -6,7 +6,7 @@ slack:
   notify: [integration, production]
 
 theme: web/themes/custom/example  # npm ci, then npm run live
-commands:                          # run in the checkout after the release
+commands:                          # run in the checkout after the deploy
   - drush theme:dev off
 
 # Host keys of the servers: ssh-keyscan -t ed25519 <host>

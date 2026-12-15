@@ -65,7 +65,7 @@ check() {
   fi
 }
 
-# Runs the step in a subshell, as the release does: $1 the jobs (DEPLOY_CRON).
+# Runs the step in a subshell, as the deploy does: $1 the jobs (DEPLOY_CRON).
 run_step() {
   (
     # shellcheck source=../server/common.sh
@@ -88,7 +88,7 @@ check "no jobs, no crontab: nothing written" "$(writes)" 0
 
 # The hoster's lines and another checkout's jobs stay.
 printf '%s\n' 'SHELL=/usr/local/bin/cron-shell' '' '10 2 * * * own-job' \
-  '# BEGIN helga-agentur/drupal-deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.' \
+  '# BEGIN helga-agentur/drupal-deploy: ~/project-preview, from conf/crontab; each deploy overwrites these lines.' \
   '* * * * * other' '# END helga-agentur/drupal-deploy: ~/project-preview' >"$CRONTAB_FILE"
 before=$(cat "$CRONTAB_FILE")
 out=$(run_step "")
@@ -99,7 +99,7 @@ out=$(run_step "$jobs")
 check "jobs: the step lists them" "$(grep -v '^::' <<<"$out")" $'*/5 * * * * drush cron\n@hourly drush php:eval \'echo "a  b";\'\nThe crontab of '"$(id -un)"' is written.'
 check "jobs: the lines before stay" "$(head -n 6 "$CRONTAB_FILE")" "$before"
 check "jobs: start mark" "$(sed -n 7p "$CRONTAB_FILE")" \
-  '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each release overwrites these lines.'
+  '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each deploy overwrites these lines.'
 check "jobs: end mark last" "$(tail -n 1 "$CRONTAB_FILE")" '# END helga-agentur/drupal-deploy: ~/project'
 check "jobs: two lines between the marks" "$(sed -n '8,$p' "$CRONTAB_FILE" | grep -c '^[^#]')" 2
 check "jobs: one write" "$(writes)" 1
@@ -172,7 +172,7 @@ for shell in sh eval-shell; do
   touch "$HOME/project/.git/deploy-unfinished"
   rm -f "$HOME/drush.log"
   out=$(run_line "${lines[0]}" 2>&1) && code=0 || code=$?
-  check "$shell: during a release the job does nothing" "$out|$code|$([ -f "$HOME/drush.log" ] && echo ran || echo idle)" "|0|idle"
+  check "$shell: during a deploy the job does nothing" "$out|$code|$([ -f "$HOME/drush.log" ] && echo ran || echo idle)" "|0|idle"
   rm -f "$HOME/project/.git/deploy-unfinished"
 done
 

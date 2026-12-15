@@ -1,9 +1,9 @@
 name: Drupal deploy
-description: Releases a Drupal project, decoupled with turbo-next or not, to its websites over SSH, and reports to Slack.
+description: Deploys a Drupal project, decoupled with turbo-next or not, to its websites over SSH, and reports to Slack.
 
 inputs:
   environment:
-    description: Environment of deploy.yml to release to.
+    description: Environment of deploy.yml to deploy to.
     required: true
   ssh-key:
     description: Private SSH key that every website of the environment accepts.

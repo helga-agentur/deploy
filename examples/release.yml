@@ -1,11 +1,11 @@
 # Copy to .github/workflows/release.yml of the project.
 #
-# A push to main releases stage; publishing a pre-release releases
+# A push to main deploys stage; publishing a pre-release deploys
 # integration; production is started by hand on a stable tag ("Use workflow
 # from" the tag, environment "production"). deploy.yml says where each
 # environment's websites are. Never add pull_request or pull_request_target:
 # code of a fork would get the SSH key.
-name: Release
+name: Deploy
 
 on:
   push:
@@ -27,13 +27,13 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  deploy:
     # A published full release starts nothing: production is started by hand.
     if: github.event_name != 'release' || github.event.release.prerelease
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: release-${{ github.event_name == 'push' && 'stage' || github.event_name == 'release' && 'integration' || inputs.environment }}
+      group: deploy-${{ github.event_name == 'push' && 'stage' || github.event_name == 'release' && 'integration' || inputs.environment }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

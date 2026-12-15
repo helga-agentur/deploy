@@ -108,7 +108,7 @@ resolve_ref() {
   ref_name=${GITHUB_REF_NAME:-}
   ref_type=${GITHUB_REF_TYPE:-}
   if [ -z "$sha" ]; then
-    sha=$(git rev-parse HEAD) || fail "No commit to release here."
+    sha=$(git rev-parse HEAD) || fail "No commit to deploy here."
     # Of several tags on the commit, a stable one first, then a pre-release.
     local tags
     tags=$(git tag --points-at HEAD 2>/dev/null || true)

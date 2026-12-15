@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Releases the checked-out project to every website of one environment.
+# Deploys the checked-out project to every website of one environment.
 #
 # Runs from the project's root: on GitHub Actions through action.yml, or on a
 # developer machine. Reads deploy.yml and checks every setting, then sends
@@ -9,7 +9,7 @@
 # script ends.
 #
 # Input, from environment variables:
-#   DEPLOY_ENVIRONMENT     environment of deploy.yml to release to (required)
+#   DEPLOY_ENVIRONMENT     environment of deploy.yml to deploy to (required)
 #   DEPLOY_CONFIG          config file, default deploy.yml
 #   DEPLOY_SSH_KEY         private SSH key; without it the running ssh-agent is used
 #   DEPLOY_GITHUB_TOKEN    token with which the servers fetch the project; on
@@ -19,7 +19,7 @@
 #   DEPLOY_SLACK_TOKEN     Slack bot token, for a run outside GitHub Actions
 #   DEPLOY_STATE           file that keeps the failed step for bin/notify
 #   DEPLOY_DRY_RUN         1: show what would run, connect nowhere
-# GitHub Actions sets GITHUB_*. Elsewhere the commit checked out is released;
+# GitHub Actions sets GITHUB_*. Elsewhere the commit checked out is deployed;
 # it has to be pushed, because the servers fetch it from GitHub.
 
 set -euo pipefail
@@ -84,7 +84,7 @@ get_website() {
   printf -v "$1" '%s' "$_website"
 }
 
-# Whether the commit to release has the file (or with $2 = tree, the
+# Whether the commit to deploy has the file (or with $2 = tree, the
 # folder) $1. Read from the commit where the checkout has it, so that an
 # untracked file on a developer machine does not count; else from disk.
 in_commit() {
@@ -101,7 +101,7 @@ in_commit() {
   fi
 }
 
-# Prints the file $1 of the commit to release (see in_commit).
+# Prints the file $1 of the commit to deploy (see in_commit).
 commit_file() {
   if git cat-file -e "$sha^{commit}" 2>/dev/null; then
     git show "$sha:$1" 2>/dev/null
@@ -277,7 +277,7 @@ read_cron_jobs() {
   cron_jobs=${cron_jobs%$'\n'}
 }
 
-# Reads and checks every setting, and what the release needs from the
+# Reads and checks every setting, and what the deploy needs from the
 # project, before anything connects anywhere.
 load_settings() {
   jq -e '.environments | type == "object"' <<<"$config" >/dev/null ||
@@ -448,7 +448,7 @@ add_env() {
 }
 
 # Sets $remote_env: the variables for the server script of the website $1
-# (JSON), kind $2 (drupal or app). The tokens are not among them: release()
+# (JSON), kind $2 (drupal or app). The tokens are not among them: deploy_website()
 # adds them without export, so only git and Composer get them.
 build_env() {
   local website=$1 kind=$2 value
@@ -488,8 +488,8 @@ build_env() {
   fi
 }
 
-# Releases one website. $1 the website as JSON, $2 drupal or app.
-release() {
+# Deploys one website. $1 the website as JSON, $2 drupal or app.
+deploy_website() {
   local website=$1 kind=$2 host user target
   get_website host "$website" host ""
   get_website user "$website" user ""
@@ -536,7 +536,7 @@ release() {
     reason=$(grep -av '^::' "$log" | grep -av '^[[:space:]]*$' | tail -n 1 || true)
   fi
   if ! grep -aq '^::error::' "$log"; then
-    echo "::error::The release on $target failed${last_step:+ at step \"$last_step\"}."
+    echo "::error::The deploy on $target failed${last_step:+ at step \"$last_step\"}."
   fi
   # SSH ends its lines with a carriage return.
   state_set reason "${reason%$'\r'}"
@@ -595,7 +595,7 @@ load_config
 load_settings
 check_ref
 
-say "Releasing $repository at $ref_name (${sha:0:7}) to $environment."
+say "Deploying $repository at $ref_name (${sha:0:7}) to $environment."
 say "Decoupled: $([ "$decoupled" = 1 ] && echo "yes, app in $app_dir/" || echo no)."
 say "The servers fetch with: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "a token" || echo "their deploy keys")."
 if [ -n "$cron_jobs" ]; then
@@ -620,10 +620,10 @@ if [ "$dry_run" != 1 ]; then
 fi
 
 for website in "${drupal_sites[@]}"; do
-  release "$website" drupal
+  deploy_website "$website" drupal
 done
 for website in ${app_sites[@]+"${app_sites[@]}"}; do
-  release "$website" app
+  deploy_website "$website" app
 done
 
 while IFS= read -r url; do
@@ -634,4 +634,4 @@ done < <(jq -r --arg decoupled "$decoupled" '.drupal[].url // empty, (if $decoup
 
 state_set failed_at ""
 say ""
-say "Released $ref_name (${sha:0:7}) to $environment."
+say "Deployed $ref_name (${sha:0:7}) to $environment."
