@@ -250,11 +250,10 @@ nothing until a release finishes.
 The jobs stand between two marks that name the checkout, `# BEGIN
 helga-agentur/drupal-deploy: ~/<path>, …` and `# END
 helga-agentur/drupal-deploy: ~/<path>`; every other line of the crontab
-stays, such as the hoster's own lines. Marks with the repository's former
-name, `helga-agentur/deploy`, are replaced by the next release. When the
-project removes its jobs, the next release removes the marked lines. A job
-that the crontab has outside the marks (Drupal's cron set up by hand or by
-the hoster) runs in addition: remove it.
+stays, such as the hoster's own lines. When the project removes its jobs,
+the next release removes the marked lines. A job that the crontab has
+outside the marks (Drupal's cron set up by hand or by the hoster) runs in
+addition: remove it.
 
 ## OpsOne Managed Server
 

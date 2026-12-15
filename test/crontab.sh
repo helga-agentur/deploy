@@ -118,31 +118,6 @@ out=$(run_step "")
 check "no jobs any more: said" "$(grep -c 'has no jobs any more' <<<"$out")" 1
 check "no jobs any more: the marked lines go" "$(cat "$CRONTAB_FILE")" "$before"
 
-# Marks with the repository's former name, from releases before the rename.
-old_marks() {
-  printf '%s\n' 'SHELL=/bin/sh' \
-    '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab; each release overwrites these lines.' \
-    '* * * * * old' '# END helga-agentur/deploy: ~/project' \
-    '# BEGIN helga-agentur/deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.' \
-    '* * * * * other' '# END helga-agentur/deploy: ~/project-preview' >"$CRONTAB_FILE"
-}
-old_marks
-out=$(run_step "$jobs")
-check "former marks: their jobs go" "$(grep -c '^\* \* \* \* \* old$' "$CRONTAB_FILE" || true)" 0
-check "former marks: their start mark goes" "$(grep -c '^# BEGIN helga-agentur/deploy: ~/project,' "$CRONTAB_FILE" || true)" 0
-check "former marks: the new marks take their place" "$(sed -n '5p;$p' "$CRONTAB_FILE")" \
-  $'# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each release overwrites these lines.\n# END helga-agentur/drupal-deploy: ~/project'
-check "former marks: another checkout's stay" "$(sed -n 2,4p "$CRONTAB_FILE")" \
-  $'# BEGIN helga-agentur/deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.\n* * * * * other\n# END helga-agentur/deploy: ~/project-preview'
-old_marks
-out=$(run_step "")
-check "former marks, no jobs any more: the marked lines go" "$(grep -c 'old\|~/project,' "$CRONTAB_FILE" || true)" 0
-
-printf '%s\n' '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab' '* * * * * x' \
-  '# END helga-agentur/drupal-deploy: ~/project' >"$CRONTAB_FILE"
-out=$(run_step "$jobs" || true)
-check "a former start mark ends at a former end mark only: refused" "$(grep -c 'without its end' <<<"$out")" 1
-
 printf '%s\n' 'SHELL=/bin/sh' '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab' '* * * * * x' >"$CRONTAB_FILE"
 out=$(run_step "$jobs" || true)
 check "a start mark without its end: refused" "$(grep -c 'without its end' <<<"$out")" 1

@@ -168,10 +168,6 @@ read_crontab() {
 cron_read() {
   local begin="# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH,"
   local end="# END helga-agentur/drupal-deploy: ~/$DEPLOY_PATH"
-  # Releases before the repository's rename (v0.2.0) wrote the marks with
-  # its former name: their lines go too, and the new marks take their place.
-  local old_begin="# BEGIN helga-agentur/deploy: ~/$DEPLOY_PATH,"
-  local old_end="# END helga-agentur/deploy: ~/$DEPLOY_PATH"
   cron_current="" cron_kept="" cron_work=0
   if [ -n "$DEPLOY_CRON" ]; then
     command -v crontab >/dev/null 2>&1 || fail "conf/crontab has jobs, but this server has no crontab command. $1"
@@ -180,18 +176,13 @@ cron_read() {
     command -v crontab >/dev/null 2>&1 || return 0
     cron_current=$(read_crontab 2>/dev/null) || return 0
   fi
-  # A start mark without its end would take the lines after it along. A
-  # start mark ends at the end mark of the same name only.
-  cron_kept=$(awk -v begin="$begin" -v end="$end" -v old_begin="$old_begin" -v old_end="$old_end" '
-    index($0, begin) == 1 || index($0, old_begin) == 1 {
-      if (closing != "") { exit 2 }
-      closing = index($0, begin) == 1 ? end : old_end
-      next
-    }
-    closing != "" && $0 == closing { closing = ""; next }
-    closing == "" { print }
-    END { if (closing != "") { exit 2 } }' <<<"$cron_current") ||
-    fail "The crontab has a line \"# BEGIN …: ~/$DEPLOY_PATH, …\" without its end \"# END …: ~/$DEPLOY_PATH\": put it in order with crontab -e. $1"
+  # A start mark without its end would take the lines after it along.
+  cron_kept=$(awk -v begin="$begin" -v end="$end" '
+    index($0, begin) == 1 { if (inside) { exit 2 } inside = 1; next }
+    inside && $0 == end { inside = 0; next }
+    !inside { print }
+    END { if (inside) { exit 2 } }' <<<"$cron_current") ||
+    fail "The crontab has a line \"$begin …\" without its end \"$end\": put it in order with crontab -e. $1"
   if [ -n "$DEPLOY_CRON" ] || [ "$cron_kept" != "$cron_current" ]; then
     cron_work=1
   fi
@@ -324,9 +315,6 @@ main() {
   local short=${DEPLOY_SHA:0:7}
   local installed=0 unfinished=0 adds_settings=0
   local routing_mark="# Written by helga-agentur/drupal-deploy from conf/routing.htaccess"
-  # Releases before the repository's rename (v0.2.0 and older) wrote its
-  # former name; the next release writes the new one.
-  local routing_mark_old="# Written by helga-agentur/deploy from conf/routing.htaccess"
 
   cd "$HOME"
   lock
@@ -376,7 +364,7 @@ main() {
     fail "~/$DEPLOY_WEBROOT is no folder (a file, or a link that leads nowhere): make it a folder of its own (the routing to the app goes there). Nothing was changed."
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/.htaccess" ] &&
-    ! grep -qF -e "$routing_mark" -e "$routing_mark_old" "$HOME/$DEPLOY_WEBROOT/.htaccess"; then
+    ! grep -qF "$routing_mark" "$HOME/$DEPLOY_WEBROOT/.htaccess"; then
     fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a release: move it away (a password or other rules belong into conf/routing.htaccess or the hoster's settings). Nothing was changed."
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/cms" ] && [ ! -L "$HOME/$DEPLOY_WEBROOT/cms" ]; then
