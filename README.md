@@ -267,7 +267,20 @@ What a turbo-next project needs there, measured on 2026-12-14:
 - PHP reads a linked `~/cnf/php.ini` (`links: { cnf/php.ini: conf/php.ini }`)
   only after a reload: add
   `sudo /usr/sbin/service php85-$(id -un) reload` to `commands` (the number
-  is the website's PHP version).
+  is the website's PHP version). The command line's PHP, which runs
+  Composer and Drush, reads the file too, through `PHP_INI_SCAN_DIR`.
+- The PHP extension `sodium` is installed but not loaded, and turbo-next
+  needs it (`lcobucci/jwt`). DDEV's PHP has it built in, so the line cannot
+  go into a `conf/php.ini` that DDEV loads as well. Instead of the link,
+  write the file in `commands`, before the reload:
+  `(cat conf/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini`
+  (it replaces OpsOne's template there, which holds comments only).
+  Written there, a changed `conf/php.ini` reaches Composer and
+  `drush deploy` one release later than a link would. Before the first
+  release, add the line by hand, as `composer install` checks it before
+  the commands run:
+  `(cat ~/cnf/php.ini; echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini`
+  (safe also where `~/cnf/php.ini` is still a link into the checkout).
 - Cron: the crontab starts with a `SHELL=` line, a wrapper that sends the
   jobs' output to syslog (`grep 'CRON \[<website>\]' /var/log/syslog`);
   it stays. The wrapper evaluates each job once more: runs of spaces

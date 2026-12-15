@@ -5,8 +5,12 @@
 slack:
   channel: C0123456789
 
-# PHP reads the linked php.ini only after a reload (85: the PHP version).
+# PHP's settings: conf/php.ini plus sodium, which turbo-next needs and
+# OpsOne's PHP has installed but not loaded. Written, not linked: DDEV loads
+# conf/php.ini too and has sodium built in. PHP reads the file only after a
+# reload (85: the PHP version).
 commands:
+  - (cat conf/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini
   - sudo /usr/sbin/service php85-$(id -un) reload
 
 known_hosts:
@@ -20,8 +24,6 @@ environments:
         path: project          # the checkout, in the website's home
         webroot: www           # gets the routing .htaccess and the link cms
         url: https://stage.example.com
-        links:
-          cnf/php.ini: conf/php.ini
     app:
       - host: server.example.com
         user: example-stage-node
@@ -35,8 +37,6 @@ environments:
         path: project
         webroot: www
         url: https://integration.example.com
-        links:
-          cnf/php.ini: conf/php.ini
     app:
       - host: server.example.com
         user: example-int-node
@@ -50,8 +50,6 @@ environments:
         path: project
         webroot: www
         url: https://www.example.com
-        links:
-          cnf/php.ini: conf/php.ini
     app:
       - host: server.example.com
         user: example-live-node
