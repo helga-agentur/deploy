@@ -1,4 +1,4 @@
-name: Helga deploy
+name: Drupal deploy
 description: Releases a Drupal project, decoupled with turbo-next or not, to its websites over SSH, and reports to Slack.
 
 inputs:
@@ -56,7 +56,7 @@ runs:
         # Without the App, Composer gets the job's token, unless the server
         # has a GitHub token of its own for Composer.
         DEPLOY_COMPOSER_TOKEN: ${{ steps.token.outputs.token }}
-        DEPLOY_STATE: ${{ runner.temp }}/helga-deploy-state
+        DEPLOY_STATE: ${{ runner.temp }}/drupal-deploy-state
       run: exec bash "$GITHUB_ACTION_PATH/bin/deploy"
 
     # Runs after a failed step and after a cancel too.
@@ -66,7 +66,7 @@ runs:
         DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
         DEPLOY_CONFIG: ${{ inputs.config }}
         DEPLOY_SLACK_TOKEN: ${{ inputs.slack-token }}
-        DEPLOY_STATE: ${{ runner.temp }}/helga-deploy-state
+        DEPLOY_STATE: ${{ runner.temp }}/drupal-deploy-state
         DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         DEPLOY_TOKEN_OUTCOME: ${{ steps.token.outcome }}
       run: bash "$GITHUB_ACTION_PATH/bin/notify"

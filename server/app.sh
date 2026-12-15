@@ -253,7 +253,7 @@ write_launcher() {
   local entry=$1 current=$2
   mkdir -p "$(dirname "$entry")"
   cat >"$entry.new" <<JS
-// Written by helga-agentur/deploy on every release; changes are overwritten.
+// Written by helga-agentur/drupal-deploy on every release; changes are overwritten.
 // Starts the release that ${current} leads to.
 const fs = require('node:fs');
 const path = require('node:path');

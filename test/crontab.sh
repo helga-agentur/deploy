@@ -88,8 +88,8 @@ check "no jobs, no crontab: nothing written" "$(writes)" 0
 
 # The hoster's lines and another checkout's jobs stay.
 printf '%s\n' 'SHELL=/usr/local/bin/cron-shell' '' '10 2 * * * own-job' \
-  '# BEGIN helga-agentur/deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.' \
-  '* * * * * other' '# END helga-agentur/deploy: ~/project-preview' >"$CRONTAB_FILE"
+  '# BEGIN helga-agentur/drupal-deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.' \
+  '* * * * * other' '# END helga-agentur/drupal-deploy: ~/project-preview' >"$CRONTAB_FILE"
 before=$(cat "$CRONTAB_FILE")
 out=$(run_step "")
 check "no jobs, a crontab without the marks: untouched" "$(cat "$CRONTAB_FILE")" "$before"
@@ -99,8 +99,8 @@ out=$(run_step "$jobs")
 check "jobs: the step lists them" "$(grep -v '^::' <<<"$out")" $'*/5 * * * * drush cron\n@hourly drush php:eval \'echo "a  b";\'\nThe crontab of '"$(id -un)"' is written.'
 check "jobs: the lines before stay" "$(head -n 6 "$CRONTAB_FILE")" "$before"
 check "jobs: start mark" "$(sed -n 7p "$CRONTAB_FILE")" \
-  '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab; each release overwrites these lines.'
-check "jobs: end mark last" "$(tail -n 1 "$CRONTAB_FILE")" '# END helga-agentur/deploy: ~/project'
+  '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each release overwrites these lines.'
+check "jobs: end mark last" "$(tail -n 1 "$CRONTAB_FILE")" '# END helga-agentur/drupal-deploy: ~/project'
 check "jobs: two lines between the marks" "$(sed -n '8,$p' "$CRONTAB_FILE" | grep -c '^[^#]')" 2
 check "jobs: one write" "$(writes)" 1
 
@@ -112,13 +112,38 @@ out=$(run_step $'0 3 * * *\tdrush new')
 check "other jobs: replace the old ones" "$(grep -c 'drush cron' "$CRONTAB_FILE" || true)" 0
 check "other jobs: the new one is in" "$(grep -c "'drush new'" "$CRONTAB_FILE")" 1
 check "other jobs: the other checkout's stay" "$(grep -c '^\* \* \* \* \* other$' "$CRONTAB_FILE")" 1
-check "other jobs: one start mark" "$(grep -c '^# BEGIN helga-agentur/deploy: ~/project,' "$CRONTAB_FILE")" 1
+check "other jobs: one start mark" "$(grep -c '^# BEGIN helga-agentur/drupal-deploy: ~/project,' "$CRONTAB_FILE")" 1
 
 out=$(run_step "")
 check "no jobs any more: said" "$(grep -c 'has no jobs any more' <<<"$out")" 1
 check "no jobs any more: the marked lines go" "$(cat "$CRONTAB_FILE")" "$before"
 
-printf '%s\n' 'SHELL=/bin/sh' '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab' '* * * * * x' >"$CRONTAB_FILE"
+# Marks with the repository's former name, from releases before the rename.
+old_marks() {
+  printf '%s\n' 'SHELL=/bin/sh' \
+    '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab; each release overwrites these lines.' \
+    '* * * * * old' '# END helga-agentur/deploy: ~/project' \
+    '# BEGIN helga-agentur/deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.' \
+    '* * * * * other' '# END helga-agentur/deploy: ~/project-preview' >"$CRONTAB_FILE"
+}
+old_marks
+out=$(run_step "$jobs")
+check "former marks: their jobs go" "$(grep -c '^\* \* \* \* \* old$' "$CRONTAB_FILE" || true)" 0
+check "former marks: their start mark goes" "$(grep -c '^# BEGIN helga-agentur/deploy: ~/project,' "$CRONTAB_FILE" || true)" 0
+check "former marks: the new marks take their place" "$(sed -n '5p;$p' "$CRONTAB_FILE")" \
+  $'# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each release overwrites these lines.\n# END helga-agentur/drupal-deploy: ~/project'
+check "former marks: another checkout's stay" "$(sed -n 2,4p "$CRONTAB_FILE")" \
+  $'# BEGIN helga-agentur/deploy: ~/project-preview, from conf/crontab; each release overwrites these lines.\n* * * * * other\n# END helga-agentur/deploy: ~/project-preview'
+old_marks
+out=$(run_step "")
+check "former marks, no jobs any more: the marked lines go" "$(grep -c 'old\|~/project,' "$CRONTAB_FILE" || true)" 0
+
+printf '%s\n' '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab' '* * * * * x' \
+  '# END helga-agentur/drupal-deploy: ~/project' >"$CRONTAB_FILE"
+out=$(run_step "$jobs" || true)
+check "a former start mark ends at a former end mark only: refused" "$(grep -c 'without its end' <<<"$out")" 1
+
+printf '%s\n' 'SHELL=/bin/sh' '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab' '* * * * * x' >"$CRONTAB_FILE"
 out=$(run_step "$jobs" || true)
 check "a start mark without its end: refused" "$(grep -c 'without its end' <<<"$out")" 1
 check "a start mark without its end: untouched" "$(sed -n 3p "$CRONTAB_FILE")" '* * * * * x'
@@ -134,7 +159,7 @@ out=$(
 )
 check "the check before the checkout: refused, nothing changed" "$(grep -c 'without its end.*Nothing was changed\.' <<<"$out")" 1
 
-printf '%s\n' "* * * * * echo '# BEGIN helga-agentur/deploy: ~/project, a mark inside a line'" >"$CRONTAB_FILE"
+printf '%s\n' "* * * * * echo '# BEGIN helga-agentur/drupal-deploy: ~/project, a mark inside a line'" >"$CRONTAB_FILE"
 before=$(cat "$CRONTAB_FILE")
 out=$(run_step "")
 check "a mark inside a line is no mark: nothing to say" "$out" ""

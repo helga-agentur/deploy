@@ -1,6 +1,6 @@
 # deploy.yml of a decoupled project with turbo-next: per environment one
 # website for Drupal (it has the domain) and one for the app, as on OpsOne
-# Managed Server. Read by helga-agentur/deploy.
+# Managed Server. Read by helga-agentur/drupal-deploy.
 
 slack:
   channel: C0123456789

@@ -1,5 +1,5 @@
 # deploy.yml of a Drupal project with its own theme, two sites per
-# environment (two tenants). Read by helga-agentur/deploy.
+# environment (two tenants). Read by helga-agentur/drupal-deploy.
 
 slack:
   channel: C0123456789        # channel ID; the bot has to be a member

@@ -1,4 +1,4 @@
-# helga-agentur/deploy
+# helga-agentur/drupal-deploy
 
 Releases a Drupal project to its websites over SSH, and reports the result to
 Slack. A decoupled project with turbo-next gets its app (Next.js) released
@@ -100,8 +100,8 @@ releases off one website.
    `.github/workflows/release.yml`. It releases stage on a push to `main`,
    integration on a published pre-release, and production when started by
    hand on a stable tag `vX.Y.Z`. A tag can be moved by whoever may push to
-   this repository: pin a commit (`helga-agentur/deploy@<sha> # v0.2.0`)
-   for a fixed version.
+   this repository: pin a commit
+   (`helga-agentur/drupal-deploy@<sha> # v0.2.0`) for a fixed version.
 2. Write `deploy.yml` in the project's root: start from
    [examples/deploy.yml](examples/deploy.yml) or, for turbo-next,
    [examples/deploy-decoupled.yml](examples/deploy-decoupled.yml). Remove
@@ -248,11 +248,13 @@ refuse it then, the release fails with the site online, and the jobs do
 nothing until a release finishes.
 
 The jobs stand between two marks that name the checkout, `# BEGIN
-helga-agentur/deploy: ~/<path>, …` and `# END helga-agentur/deploy:
-~/<path>`; every other line of the crontab stays, such as the hoster's own
-lines. When the project removes its jobs, the next release removes the
-marked lines. A job that the crontab has outside the marks (Drupal's cron
-set up by hand or by the hoster) runs in addition: remove it.
+helga-agentur/drupal-deploy: ~/<path>, …` and `# END
+helga-agentur/drupal-deploy: ~/<path>`; every other line of the crontab
+stays, such as the hoster's own lines. Marks with the repository's former
+name, `helga-agentur/deploy`, are replaced by the next release. When the
+project removes its jobs, the next release removes the marked lines. A job
+that the crontab has outside the marks (Drupal's cron set up by hand or by
+the hoster) runs in addition: remove it.
 
 ## OpsOne Managed Server
 
