@@ -6,12 +6,21 @@
 # release keeps serving: the build takes in what is in shared/ (such as
 # .env) at that time. Then the link "current" switches and the app restarts.
 # When the restart or the check fails, or the deploy stops after the
-# switch, "current" goes back to the former release.
+# switch, "current" goes back to the former release. A rollback to a commit
+# whose release is still kept and ran before switches to it without a
+# build.
+#
+# bin/deploy runs it twice: with DEPLOY_PHASE=check it fetches the commit
+# and checks, before any website changes; with DEPLOY_PHASE=deploy it
+# deploys.
 #
 #   ~/<path>/repository.git          bare copy of the repository
-#   ~/<path>/releases/<time>-<sha>   the app folder of each release
+#   ~/<path>/releases/<time>-<sha>   the app folder of each release, with
+#                                    .deploy-revision: what it was built from
 #   ~/<path>/current                 link to the running release
 #   ~/<path>/shared/                 files every release links, such as .env
+#   ~/.deploy/<path>.revision        what runs, and <path>.history: the
+#                                    deploys (see record_deploy)
 
 main() {
   exec </dev/null
@@ -20,7 +29,8 @@ main() {
 
   local base="$HOME/$DEPLOY_PATH"
   local short=${DEPLOY_SHA:0:7}
-  local release kept old_sockets
+  local release kept old_sockets reuse=""
+  local git_dir="--git-dir=$base/repository.git"
   release="$base/releases/$(date -u +%Y%m%dT%H%M%SZ)-$short"
 
   [ -n "$DEPLOY_APP_PORT" ] || fail "deploy.yml names no port of the app."
@@ -30,37 +40,80 @@ main() {
   umask 077
   cd "$HOME"
   lock
+  DEPLOY_STARTED=$(utc_now)
   mkdir -p "$base/releases" "$base/shared"
-  # Builds that failed or were rolled back make room before the next one.
-  prune_releases "$base" "$DEPLOY_RELEASES_KEEP"
-
-  step "Fetch $DEPLOY_REF ($short)"
   if [ ! -d "$base/repository.git" ]; then
     git init --quiet --bare "$base/repository.git"
   fi
-  # Into a ref: the next fetch then sends only what is new.
-  with_git_token git --git-dir="$base/repository.git" fetch --quiet --no-tags "$(remote_url)" "+$DEPLOY_SHA:refs/deploy/last"
-  # Its last use: npm and the build run in this shell.
-  unset DEPLOY_GITHUB_TOKEN
-  # The upkeep that the fetch left out, without the token.
-  git --git-dir="$base/repository.git" gc --auto --quiet 9>&- || true
+  DEPLOY_FROM=""
+  if [ -L "$base/current" ] && [ -d "$base/current" ]; then
+    DEPLOY_FROM=$(release_commit "$base" "$(readlink -f "$base/current")")
+  fi
+  if [ "$DEPLOY_ROLLBACK" = 1 ]; then
+    reuse=$(kept_release "$base" "$DEPLOY_SHA")
+  fi
 
-  step "Unpack $DEPLOY_APP_DIR/"
-  mkdir "$release"
-  # Archiving the folder's own tree leaves out the repository root's
-  # .gitattributes, so a root "export-ignore" cannot empty the release.
-  git --git-dir="$base/repository.git" archive "$DEPLOY_SHA:$DEPLOY_APP_DIR" | tar -x -C "$release"
-  link_shared "$base" "$release"
+  if [ "$DEPLOY_PHASE" = check ]; then
+    step "Fetch $DEPLOY_REF ($short)"
+    fetch_commit "$base"
+    step "Checks before any change"
+    show_revision
+    check_order "$DEPLOY_FROM" "~/$DEPLOY_PATH" "$git_dir"
+    if [ -n "$reuse" ]; then
+      echo "Rollback: switches to the kept release $(basename "$reuse"), without a build."
+    else
+      check_node "$DEPLOY_APP_DIR" "$git_dir"
+    fi
+    echo "::endgroup::"
+    echo "~/$DEPLOY_PATH is ready for $DEPLOY_REF ($short)."
+    return 0
+  fi
 
-  step "npm ci"
-  cd "$release"
-  use_node "$release"
-  # 9>&-: a build left running after a cut must not hold the lock.
-  npm ci --no-audit --no-fund --include=dev 9>&-
+  if [ -n "$reuse" ] && [ "$reuse" = "$(readlink -f "$base/current")" ]; then
+    echo "~/$DEPLOY_PATH runs $(basename "$reuse") already, built from $short."
+    return 0
+  fi
+  # Builds that failed or were rolled back make room before the next one;
+  # the release a rollback switches to stays, also beyond releases_keep.
+  prune_releases "$base" "$DEPLOY_RELEASES_KEEP" "$reuse"
 
-  step "Build"
-  npm run build 9>&-
-  cd "$HOME"
+  if [ -n "$reuse" ]; then
+    step "Rollback to $(basename "$reuse")"
+    check_order "$DEPLOY_FROM" "~/$DEPLOY_PATH" "$git_dir"
+    echo "Its build ran before, with ~/$DEPLOY_PATH/shared/ as it was then; this deploy does not build."
+    release=$reuse
+    unset DEPLOY_GITHUB_TOKEN
+  else
+    step "Fetch $DEPLOY_REF ($short)"
+    fetch_commit "$base"
+    # Its last use: npm and the build run in this shell.
+    unset DEPLOY_GITHUB_TOKEN
+    check_order "$DEPLOY_FROM" "~/$DEPLOY_PATH" "$git_dir"
+
+    step "Unpack $DEPLOY_APP_DIR/"
+    mkdir "$release"
+    # Archiving the folder's own tree leaves out the repository root's
+    # .gitattributes, so a root "export-ignore" cannot empty the release.
+    git "$git_dir" archive "$DEPLOY_SHA:$DEPLOY_APP_DIR" | tar -x -C "$release"
+    {
+      echo "# What this release was built from: written by helga-agentur/drupal-deploy."
+      echo "commit=$DEPLOY_SHA"
+      echo "ref=$(one_line "$DEPLOY_REF")"
+      echo "built=$(utc_now)"
+    } >"$release/.deploy-revision"
+    link_shared "$base" "$release"
+
+    step "npm ci"
+    cd "$release"
+    use_node "$release"
+    # limit closes fd 9: a build left running after a cut must not hold the
+    # lock.
+    limit build npm ci --no-audit --no-fund --include=dev
+
+    step "Build"
+    limit build npm run build
+    cd "$HOME"
+  fi
 
   step "Switch to $short"
   DEPLOY_PREVIOUS=""
@@ -85,6 +138,7 @@ main() {
   # Set before the start file and the switch: a stop right after either
   # still goes back.
   DEPLOY_SWITCHED=1
+  DEPLOY_CHANGED=1
   write_launcher "$HOME/$DEPLOY_APP_ENTRY" "$base/current"
   switch_to "$base" "$release"
 
@@ -93,7 +147,7 @@ main() {
   # comes from a process that ran before.
   old_sockets=$(listening_sockets)
   DEPLOY_RESTARTED=1
-  bash -c "$DEPLOY_APP_RESTART" </dev/null 9>&- || fail "The restart command failed."
+  limit restart bash -c "$DEPLOY_APP_RESTART" || fail "The restart command failed."
 
   step "Check the app on port $DEPLOY_APP_PORT"
   if ! app_answers "$old_sockets"; then
@@ -105,6 +159,7 @@ main() {
   fi
   port_is_mine || fail "Another user's process listens on port $DEPLOY_APP_PORT: the app could not start there."
   DEPLOY_SWITCHED=0
+  DEPLOY_RUNS=1
   # The mark of a release that ran: pruning keeps the newest of these.
   touch "$release/.deploy-built"
   echo "The app answers with $app_code."
@@ -116,10 +171,55 @@ main() {
   echo "Deployed the app at $DEPLOY_REF ($short)."
 }
 
-# Runs when the deploy ends, also after an error (see on_exit): a release
-# that was switched to but not confirmed gives way to the former one. It has
-# no mark, so the next deploy removes it.
+# Fetches the commit into the bare repository of the app folder $1, into a
+# ref: the next fetch then sends only what is new.
+fetch_commit() {
+  limit fetch with_git_token git --git-dir="$1/repository.git" fetch --quiet --no-tags "$(remote_url)" "+$DEPLOY_SHA:refs/deploy/last"
+  # The commit that runs stays, also when it is in no other ref.
+  if [ -n "$DEPLOY_FROM" ]; then
+    git --git-dir="$1/repository.git" update-ref refs/deploy/running "$DEPLOY_FROM" 2>/dev/null || true
+  fi
+  # The upkeep that the fetch left out, without the token.
+  git --git-dir="$1/repository.git" gc --auto --quiet 9>&- || true
+}
+
+# The commit that the release $2 of the app folder $1 was built from: from
+# its .deploy-revision, else (a release of an earlier version) from the
+# short commit in its name. Nothing when that cannot be told.
+release_commit() {
+  local commit
+  commit=$(sed -n 's/^commit=//p' "$2/.deploy-revision" 2>/dev/null | head -n 1 || true)
+  if [ -z "$commit" ]; then
+    commit=$(git --git-dir="$1/repository.git" rev-parse --verify -q "${2##*-}^{commit}" 2>/dev/null || true)
+  fi
+  echo "$commit"
+}
+
+# The newest release of the app folder $1 that was built from the commit $2
+# and ran (it has the mark .deploy-built); nothing when none is kept.
+kept_release() {
+  local old
+  while IFS= read -r old; do
+    if [ -f "$old/.deploy-built" ] && [ "$(release_commit "$1" "$old")" = "$2" ]; then
+      echo "$old"
+      return 0
+    fi
+  done < <(find "$1/releases" -mindepth 1 -maxdepth 1 -type d | sort -r)
+}
+
+# Runs when the deploy ends, also after an error (see on_exit), with the
+# exit code: a release that was switched to but not confirmed gives way to
+# the former one. It has no mark, so the next deploy removes it. Then the
+# record of a deploy that switched.
 after_release() {
+  go_back || true
+  if [ "${DEPLOY_CHANGED:-0}" = 1 ]; then
+    record_deploy "$1" "${DEPLOY_RUNS:-0}"
+  fi
+}
+
+# The former release again, after a switch that was not confirmed.
+go_back() {
   local back=""
   [ "${DEPLOY_SWITCHED:-0}" = 1 ] || return 0
   DEPLOY_SWITCHED=0
@@ -135,7 +235,7 @@ after_release() {
   [ -n "$back" ] || return 0
   if [ "${DEPLOY_RESTARTED:-0}" != 1 ]; then
     echo "Went back to $back."
-  elif bash -c "$DEPLOY_APP_RESTART" </dev/null 9>&-; then
+  elif limit restart bash -c "$DEPLOY_APP_RESTART"; then
     echo "Went back to $back and restarted it."
   else
     echo "::warning::Went back to $back, but its restart failed too."
@@ -144,12 +244,13 @@ after_release() {
 
 # Removes old releases in $1: unfinished, failed and rolled-back builds
 # always, of the finished ones all but the newest $2. The running release
-# always stays.
+# always stays, and the release $3 when given.
 prune_releases() {
-  local base=$1 keep=$2 current old kept=0
+  local base=$1 keep=$2 spare=${3:-} current old kept=0
   current=$(readlink -m "$base/current")
   while IFS= read -r old; do
-    if [ "$(readlink -f "$old")" = "$current" ] || { [ -f "$old/.deploy-built" ] && [ "$kept" -lt "$keep" ]; }; then
+    if [ "$(readlink -f "$old")" = "$current" ] || { [ -n "$spare" ] && [ "$old" = "$spare" ]; } ||
+      { [ -f "$old/.deploy-built" ] && [ "$kept" -lt "$keep" ]; }; then
       kept=$((kept + 1))
       continue
     fi

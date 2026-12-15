@@ -3,15 +3,23 @@
 # main. Everything stays inside functions so that bash has read the whole
 # script before a command could read from the same input.
 #
+# bin/deploy runs it twice on each website. With DEPLOY_PHASE=check it
+# fetches the commit and runs the checks that need no change, on every
+# website before the first one changes; with DEPLOY_PHASE=deploy it runs the
+# quick ones again and deploys.
+#
 # The checkout is updated in place. A failed deploy leaves the site in
 # maintenance mode (where that is on) and names the failed step. Two marks in
 # .git/ remember what a run cannot see from the files:
 #   deploy-new         cloned by a deploy, Drupal not installed yet
 #   deploy-unfinished  a deploy began to change the checkout and did not
 #                      finish: the next one forces its checkout
+# In ~/.deploy, <name>.revision says what runs and <name>.history lists the
+# deploys (see record_deploy); <name>.config-status keeps the configuration
+# that differed from the export when the last deploy ended.
 
 drush() {
-  vendor/bin/drush "$@"
+  limit drush vendor/bin/drush "$@"
 }
 
 # Drupal write-protects each site folder (a folder of sites/ with a
@@ -42,10 +50,22 @@ site_permissions() {
   done
 }
 
-# Runs when the deploy ends, also after an error (see on_exit).
+# Runs when the deploy ends, also after an error (see on_exit), with the
+# exit code: write protection again, and the record of a deploy that changed
+# something.
 after_release() {
+  local runs=0
   if [ "${DEPLOY_UNPROTECTED:-0}" = 1 ]; then
     site_permissions a-w
+  fi
+  if [ "${DEPLOY_CHANGED:-0}" = 1 ]; then
+    # A deploy of the running commit that stopped before its checkout
+    # leaves the record of the deploy that brought it.
+    if [ "${DEPLOY_CHECKED_OUT:-0}" = 1 ] &&
+      [ "$(git -C "$HOME/$DEPLOY_PATH" rev-parse --verify -q HEAD 2>/dev/null)" = "$DEPLOY_SHA" ]; then
+      runs=1
+    fi
+    record_deploy "$1" "$runs"
   fi
 }
 
@@ -60,24 +80,317 @@ dump_prefix() {
   echo "$DEPLOY_ENVIRONMENT-${DEPLOY_PATH//\//-}"
 }
 
-# Maintenance mode on where set, then a database dump.
+# Maintenance mode on where set (not with $1 = no-maintenance), then a
+# database dump, checked before it counts. When the dump fails before the
+# checkout, the site stays as it was: maintenance mode goes off again,
+# unless a failed deploy had left it on.
 before_changes() {
-  if [ "$DEPLOY_MAINTENANCE" = 1 ]; then
+  local dumps name problem was_on=1
+  DEPLOY_CHANGED=1
+  if [ "$DEPLOY_MAINTENANCE" = 1 ] && [ "${1:-}" != no-maintenance ]; then
     step "Maintenance mode on"
+    if [ "$(drush state:get system.maintenance_mode 2>/dev/null || true)" != 1 ]; then
+      was_on=0
+    fi
     drush maint:set 1
   fi
   step "Database dump"
-  local dumps name
   dumps=$(dumps_dir)
   name="$(dump_prefix)-$(date -u +%Y%m%dT%H%M%SZ)-${DEPLOY_SHA:0:7}.sql"
   # Written under a temporary name: a dump cut off (a full disk) never
   # counts as one, also not when old dumps are pruned.
   rm -f "$dumps/.partial-$(dump_prefix)-"*
-  if ! drush sql:dump --gzip --result-file="$dumps/.partial-$name"; then
+  if ! limit dump vendor/bin/drush sql:dump --gzip --result-file="$dumps/.partial-$name"; then
     rm -f "$dumps/.partial-$name.gz"
-    fail "The database dump failed."
+    dump_failed "$was_on" "The database dump failed."
+  fi
+  problem=$(dump_problem "$dumps/.partial-$name.gz")
+  # Before an import, a database that holds next to nothing (an import that
+  # was cut off) has nothing to keep.
+  if [ "$DEPLOY_RESTORE_DUMP" = 1 ] && [[ $problem == "it has "*" bytes only" ]]; then
+    echo "::warning::The dump of the database before the import is near empty ($problem): the database held next to nothing. The import goes on."
+    problem=""
+  fi
+  if [ -n "$problem" ]; then
+    rm -f "$dumps/.partial-$name.gz"
+    dump_failed "$was_on" "The database dump is not usable: $problem."
   fi
   mv "$dumps/.partial-$name.gz" "$dumps/$name.gz"
+  DEPLOY_DUMP_NAME="$name.gz"
+  echo "~/db-dumps/$name.gz, $(du -h "$dumps/$name.gz" | cut -f1)."
+}
+
+# Stops after a failed dump. Before the checkout, nothing was changed, and
+# $1 = 0 lifts the maintenance mode that this deploy set. $2 the message.
+dump_failed() {
+  if [ "${DEPLOY_CHECKED_OUT:-0}" = 1 ]; then
+    fail "$2 The checkout is at ${DEPLOY_SHA:0:7}, the database as it was."
+  fi
+  if [ "$1" = 0 ]; then
+    drush maint:set 0 || true
+    fail "$2 Nothing was changed: maintenance mode is off again."
+  fi
+  fail "$2 Nothing was changed."
+}
+
+# Prints what is wrong with the gzipped dump $1, nothing when it is fine:
+# gzip reads it to its end, it is not near empty, and a dump of mysqldump
+# (MySQL, MariaDB) or pg_dump ends with the line they write last. A dump
+# without their first comment lines (comments switched off) is taken as it
+# is.
+dump_problem() {
+  local file=$1 size first last
+  size=$(wc -c <"$file" | tr -d ' ')
+  if [ "$size" -lt 1024 ]; then
+    echo "it has $size bytes only"
+    return 0
+  fi
+  # pg_dump ends with comment lines, an empty one and (since 17.6)
+  # \unrestrict after its last word.
+  if ! last=$(gzip -dc -- "$file" | tail -n 8); then
+    echo "gzip cannot read it to its end"
+    return 0
+  fi
+  first=$(gzip -dc -- "$file" 2>/dev/null | head -n 8 || true)
+  case "$first" in
+    *"MySQL dump"* | *"MariaDB dump"*)
+      grep -q '^-- Dump completed' <<<"$last" || echo "it lacks the last line of mysqldump (-- Dump completed): it was cut off"
+      ;;
+    *"PostgreSQL database dump"*)
+      grep -q '^-- PostgreSQL database dump complete' <<<"$last" || echo "it lacks the last line of pg_dump: it was cut off"
+      ;;
+  esac
+}
+
+# The first fields of the lines of $1, the first five joined, with how many
+# there are in all.
+summary() {
+  local count
+  count=$(grep -c . <<<"$1" || true)
+  printf '%s' "$(cut -f1 <<<"$1" | head -n 5 | paste -sd ',' - | sed 's/,/, /g')"
+  if [ "$count" -gt 5 ]; then
+    printf ' and %s more' "$((count - 5))"
+  fi
+}
+
+# Before any change: whether this server's PHP and its extensions meet what
+# the commit's composer.json and the packages of its composer.lock require
+# (composer check-platform-reqs reads the lock file where it finds no
+# vendor/). A new PHP requirement shows here rather than in the middle of
+# composer install.
+check_platform() {
+  local tmp="$HOME/.deploy/platform"
+  local -a args=(check-platform-reqs --no-interaction --no-plugins)
+  if [ "$DEPLOY_COMPOSER_DEV" != 1 ]; then
+    args+=(--no-dev)
+  fi
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  git show "$DEPLOY_SHA:composer.json" >"$tmp/composer.json"
+  # bin/deploy has refused a commit without composer.lock.
+  git show "$DEPLOY_SHA:composer.lock" >"$tmp/composer.lock"
+  local output code=0
+  output=$(cd "$tmp" && limit composer composer "${args[@]}" 2>&1) || code=$?
+  rm -rf "$tmp"
+  if [ "$code" != 0 ]; then
+    # The requirements that are met stay out: a list of 30 lines hides the
+    # one that matters.
+    grep -vE '[[:space:]]success([[:space:]]|$)|^No vendor dir present' <<<"$output" || true
+    fail "PHP on this server does not meet what $short requires (above): set the PHP version or add the extensions at the hoster first. Nothing was changed."
+  fi
+  local version
+  version=$(sed -n 's/^php[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' <<<"$output" | head -n 1)
+  echo "PHP${version:+ $version} and its extensions meet what composer.lock requires."
+}
+
+# The configuration that differs between the database and the export in
+# the checkout: "name<TAB>state" lines, sorted. Fails when Drush cannot
+# tell.
+config_status() {
+  local output
+  output=$(drush config:status --format=tsv --fields=name,state 2>/dev/null) || return 1
+  printf '%s\n' "$output" | grep -v '^[[:space:]]*$' | LC_ALL=C sort || true
+}
+
+# Before any change: configuration that was changed on the site since the
+# last deploy, which drush deploy would overwrite. It differs from the
+# export of the running commit, and did not differ when the last deploy
+# ended (~/.deploy/<name>.config-status): Drupal's own changes during a
+# deploy, such as translations of configuration from locale:update, do not
+# count. config_changes says whether it stops the deploy or warns.
+check_config_changes() {
+  local now known="" changed file
+  file="$HOME/.deploy/$(record_name).config-status"
+  if ! now=$(config_status); then
+    echo "::warning::drush config:status failed on ~/$DEPLOY_PATH: configuration changed on the site was not checked."
+    return 0
+  fi
+  if [ -f "$file" ]; then
+    known=$(cat "$file")
+  fi
+  changed=$(LC_ALL=C comm -13 <(printf '%s\n' "$known") <(printf '%s\n' "$now") | grep -v '^$' || true)
+  if [ -z "$changed" ]; then
+    echo "No configuration was changed on the site since the last deploy."
+    return 0
+  fi
+  echo "Changed on the site since the last deploy:"
+  printf '%s\n' "$changed" | head -n 30
+  if [ "$DEPLOY_CONFIG_CHANGES" = stop ]; then
+    fail "Configuration was changed on the site since the last deploy, and drush deploy would overwrite it: $(summary "$changed"). Export it into the project, or set config_changes to warn. Nothing was changed."
+  fi
+  echo "::warning::Configuration was changed on ~/$DEPLOY_PATH since the last deploy; drush deploy overwrites it: $(summary "$changed")."
+}
+
+# The titles of the errors in Drupal's status report, sorted. Fails when
+# Drush cannot tell.
+status_errors() {
+  local output
+  output=$(drush core:requirements --severity=2 --field=title --format=list 2>/dev/null) || return 1
+  printf '%s\n' "$output" | grep -v '^[[:space:]]*$' | LC_ALL=C sort -u || true
+}
+
+# The ID of the newest entry of Drupal's database log: 0 when the log is
+# empty, nothing when it is off (no dblog).
+newest_log_id() {
+  local id
+  id=$(drush watchdog:show --count=1 --fields=wid --format=list 2>/dev/null) || return 0
+  id=$(head -n 1 <<<"$id")
+  if [[ $id =~ ^[0-9]+$ ]]; then
+    echo "$id"
+  else
+    echo 0
+  fi
+}
+
+# Before the changes, for the checks after the deploy: the errors of the
+# status report and the newest log entry.
+drupal_baseline() {
+  if [ "$DEPLOY_STATUS_REPORT" != ignore ]; then
+    if status_before=$(status_errors); then
+      status_known=1
+    else
+      status_before=""
+    fi
+  fi
+  log_mark=$(newest_log_id)
+}
+
+# After the deploy: the configuration that differs from the export now
+# (kept for the next deploy's check), errors logged since the deploy began,
+# development modules that are on, and errors of the status report that it
+# did not have before: status_report: stop fails the deploy then (the site
+# runs the new code), warn warns.
+checks_after() {
+  local file after new logged modules dev
+  if [ "$DEPLOY_CONFIG_CHANGES" != ignore ]; then
+    file="$HOME/.deploy/$(record_name).config-status"
+    if config_status >"$file.new"; then
+      mv -f "$file.new" "$file"
+    else
+      rm -f "$file.new"
+    fi
+  fi
+  if [ -n "$log_mark" ]; then
+    # Error, Critical and Alert by their numbers: Drush gives the names in
+    # the site's language. (Emergency, 0, Drupal itself does not log.)
+    logged=$(for level in 1 2 3; do
+      drush watchdog:show --severity="$level" --count=100 --fields=wid,type,message --format=tsv 2>/dev/null || true
+    done | awk -F'\t' -v mark="$log_mark" '$1 + 0 > mark + 0' | LC_ALL=C sort -n || true)
+    if [ -n "$logged" ]; then
+      printf '%s\n' "$logged" | cut -c1-300 | head -n 20
+      local count
+      count=$(grep -c . <<<"$logged")
+      echo "::warning::$count $([ "$count" = 1 ] && echo "error was" || echo "errors were") logged on ~/$DEPLOY_PATH during the deploy (above; drush watchdog:show --severity=Error, also Critical and Alert)."
+    else
+      echo "No errors were logged during the deploy."
+    fi
+  fi
+  if [ -n "$DEPLOY_DEV_MODULES" ]; then
+    modules=$(drush pm:list --status=enabled --type=module --field=name 2>/dev/null || true)
+    dev=$(LC_ALL=C comm -12 <(tr ' ' '\n' <<<"$DEPLOY_DEV_MODULES" | grep -v '^$' | LC_ALL=C sort -u) \
+      <(printf '%s\n' "$modules" | LC_ALL=C sort -u) || true)
+    if [ -n "$dev" ]; then
+      echo "::warning::Development modules are on in $DEPLOY_ENVIRONMENT (~/$DEPLOY_PATH): $(summary "$dev"). Keep them out of this environment, such as with Config Split."
+    fi
+  fi
+  [ "$DEPLOY_STATUS_REPORT" != ignore ] || return 0
+  if ! after=$(status_errors); then
+    echo "::warning::drush core:requirements failed on ~/$DEPLOY_PATH: the status report was not checked."
+    return 0
+  fi
+  new=$(LC_ALL=C comm -13 <(printf '%s\n' "$status_before") <(printf '%s\n' "$after") | grep -v '^$' || true)
+  if [ -z "$new" ]; then
+    echo "Drupal's status report has no new errors."
+    return 0
+  fi
+  if [ "$status_known" = 1 ] && [ "$DEPLOY_STATUS_REPORT" = stop ]; then
+    fail "Drupal's status report on ~/$DEPLOY_PATH has errors it did not have before the deploy: $(summary "$new"). The site runs $short: see /admin/reports/status."
+  fi
+  echo "::warning::Drupal's status report on ~/$DEPLOY_PATH has errors$([ "$status_known" = 1 ] && echo " it did not have before the deploy"): $(summary "$new")."
+}
+
+# For restore-dump: the dump to import, as the history names it, preferably
+# the one taken when the website last left the commit it goes back to (the
+# newest line whose from is that commit): the database as it was under
+# that code. Else the one taken before the deploy that brought the running
+# commit (the newest line whose commit runs now and whose from is another
+# one). When the website runs the commit already, a rollback to it that
+# failed (also during its import) leaves its dump for this one. Sets
+# DEPLOY_RESTORE_FILE, or stops.
+find_restore_dump() {
+  local history found="" name from commit ended problem said
+  history="$HOME/.deploy/$(record_name).history"
+  if [ -z "$DEPLOY_FROM" ]; then
+    fail "restore-dump: ~/$DEPLOY_PATH runs no commit yet: there is no deploy to undo. Nothing was changed."
+  fi
+  if [ "$DEPLOY_FROM" = "$DEPLOY_SHA" ]; then
+    found=$(awk -F'\t' -v sha="$DEPLOY_SHA" '!/^#/ && NF >= 9 { last = $0 }
+      END { split(last, f, "\t"); if (f[3] == "rollback" && f[5] == sha && f[4] != "ok" && f[9] != "") print f[9] "\t" f[4] }' \
+      "$history" 2>/dev/null || true)
+    [ -n "$found" ] ||
+      fail "restore-dump: ~/$DEPLOY_PATH runs $short already: there is no deploy to undo. Nothing was changed."
+    name=${found%%$'\t'*}
+    ended=${found#*$'\t'}
+    said="the dump of the last rollback to $short, which $ended"
+  else
+    found=$(awk -F'\t' -v sha="$DEPLOY_SHA" -v running="$DEPLOY_FROM" '
+      !/^#/ && $8 != "" && $5 != $7 && $7 == sha { left = $8 "\t" $7 "\t" $5 }
+      !/^#/ && $8 != "" && $5 != $7 && $5 == running { brought = $8 "\t" $7 "\t" $5 }
+      END { if (left != "") print left; else if (brought != "") print brought }' "$history" 2>/dev/null || true)
+    [ -n "$found" ] ||
+      fail "restore-dump: ~/.deploy/$(record_name).history names no dump taken when ~/$DEPLOY_PATH left $short, nor one from before ${DEPLOY_FROM:0:7} was deployed. Restore one of ~/db-dumps by hand (drush sql:drop, then gzip -dc <dump> | drush sql:cli). Nothing was changed."
+    IFS=$'\t' read -r name from commit <<<"$found"
+    said="taken before ~/$DEPLOY_PATH went from ${from:0:7} to ${commit:0:7}"
+  fi
+  DEPLOY_RESTORE_FILE="$(dumps_dir)/$name"
+  if [ ! -f "$DEPLOY_RESTORE_FILE" ]; then
+    fail "restore-dump: ~/db-dumps/$name, $said, is gone (dumps_keep). Nothing was changed."
+  fi
+  if [ "$DEPLOY_PHASE" = check ]; then
+    problem=$(dump_problem "$DEPLOY_RESTORE_FILE")
+    if [ -n "$problem" ]; then
+      fail "restore-dump: ~/db-dumps/$name is not usable: $problem. Nothing was changed."
+    fi
+    echo "restore-dump: imports ~/db-dumps/$name, $said, before drush deploy."
+  fi
+}
+
+# The rollback's restore-dump: replaces the database with the dump from
+# before the deploy that it undoes. What the database held until now is in
+# this deploy's own dump.
+restore_dump() {
+  step "Restore ~/db-dumps/${DEPLOY_RESTORE_FILE##*/}"
+  if [ -n "${DEPLOY_DUMP_NAME:-}" ]; then
+    echo "The database until now is in ~/db-dumps/$DEPLOY_DUMP_NAME."
+  fi
+  # Recorded before the import: a rollback that stops during it leaves the
+  # name for the next one (find_restore_dump).
+  DEPLOY_RESTORED=${DEPLOY_RESTORE_FILE##*/}
+  drush sql:drop --yes
+  # Not sql:query --file: Drush unpacks a .sql.gz in place there, and the
+  # dump would lose the name that the history and the removal of old dumps
+  # know it by.
+  gzip -dc "$DEPLOY_RESTORE_FILE" | limit dump vendor/bin/drush sql:cli
 }
 
 # Whether the database answers, also when Drupal fails to start:
@@ -103,7 +416,8 @@ database_tables() {
     sqlite) query="SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'" ;;
     *) return 0 ;;
   esac
-  drush sql:query "$query" 2>/dev/null | tail -n 1 | grep -E '^[0-9]+$' || true
+  # Drush 13 ends the output with an empty line.
+  drush sql:query "$query" 2>/dev/null | grep -E '^[0-9]+$' | tail -n 1 || true
 }
 
 # Whether Drupal of this checkout reaches its database.
@@ -313,11 +627,14 @@ main() {
   local dir="$HOME/$DEPLOY_PATH"
   local docroot=$DEPLOY_DOCROOT
   local short=${DEPLOY_SHA:0:7}
-  local installed=0 unfinished=0 adds_settings=0
+  local installed=0 unfinished=0 adds_settings=0 restored=0
   local routing_mark="# Written by helga-agentur/drupal-deploy from conf/routing.htaccess"
+  # For the checks after the deploy (drupal_baseline).
+  local status_before="" status_known=0 log_mark=""
 
   cd "$HOME"
   lock
+  DEPLOY_STARTED=$(utc_now)
 
   step "Fetch $DEPLOY_REF ($short)"
   if [ ! -d "$dir/.git" ]; then
@@ -337,9 +654,16 @@ main() {
       fail "The checkout in ~/$DEPLOY_PATH has local changes. Nothing was changed."
     fi
   fi
+  # The commit that runs; none in a checkout where Drupal was never seen
+  # installed.
+  DEPLOY_FROM=""
+  if [ ! -f .git/deploy-new ]; then
+    DEPLOY_FROM=$(git rev-parse --verify -q HEAD || true)
+  fi
   # Also when the commit is here: a fetch that was cut off can leave it
   # without all its files. The ref tells the next fetch what is here.
-  with_git_token git fetch --quiet --no-tags "$(remote_url)" "+$DEPLOY_SHA:refs/deploy/release"
+  limit fetch with_git_token git fetch --quiet --no-tags "$(remote_url)" "+$DEPLOY_SHA:refs/deploy/release"
+  check_order "$DEPLOY_FROM" "~/$DEPLOY_PATH"
   # The upkeep that the fetch left out, without the token.
   git gc --auto --quiet 9>&- || true
   if [ "$unfinished" = 1 ] && [ ! -f .git/deploy-new ]; then
@@ -378,8 +702,10 @@ main() {
 
   if drupal_installed; then
     installed=1
-    rm -f .git/deploy-new
-    before_changes
+    # In the deploy pass: there, too, the checkout counts as new until now.
+    if [ "$DEPLOY_PHASE" = deploy ]; then
+      rm -f .git/deploy-new
+    fi
   elif [ "$unfinished" = 0 ] && [ ! -f .git/deploy-new ] && [ "$adds_settings" = 0 ]; then
     # A deploy saw Drupal installed. When the database answers, or Drush
     # itself does not run (a new PHP version, a broken vendor/), the code
@@ -387,14 +713,51 @@ main() {
     # comes after Composer. Otherwise the database is down or the settings
     # are wrong. (A new checkout takes every commit until a deploy sees
     # Drupal installed: a fix may be needed to install it.)
-    if database_answers || ! drush version >/dev/null 2>&1; then
-      echo "::warning::Drupal does not start with the code on the server. The deploy goes on; maintenance mode and the dump follow composer install."
-    else
+    if ! database_answers && drush version >/dev/null 2>&1; then
       fail "Drush cannot reach Drupal's database; run drush status on the server. Nothing was changed."
+    fi
+    if [ "$DEPLOY_PHASE" = check ]; then
+      echo "::warning::Drupal does not start with the code on ~/$DEPLOY_PATH. The deploy goes on; maintenance mode and the dump follow composer install."
     fi
   fi
 
+  if [ "$DEPLOY_PHASE" = check ]; then
+    step "Checks before any change"
+    show_revision
+    check_platform
+    if [ -n "$DEPLOY_THEME" ]; then
+      check_node "$DEPLOY_THEME"
+    fi
+    if [ -n "$DEPLOY_COMMANDS" ] && git cat-file -e "$DEPLOY_SHA:.nvmrc" 2>/dev/null; then
+      check_node .
+    fi
+    if [ "$DEPLOY_CONFIG_CHANGES" = ignore ]; then
+      :
+    elif [ "$DEPLOY_RESTORE_DUMP" = 1 ]; then
+      echo "Configuration changed on the site is not checked: restore-dump replaces the database."
+    elif [ "$installed" = 1 ] && [ "$unfinished" = 0 ]; then
+      check_config_changes
+    else
+      echo "Configuration changed on the site is not checked: $([ "$installed" = 1 ] && echo "the last deploy did not finish" || echo "Drupal does not start here")."
+    fi
+    if [ "$DEPLOY_RESTORE_DUMP" = 1 ]; then
+      find_restore_dump
+    fi
+    echo "::endgroup::"
+    echo "~/$DEPLOY_PATH is ready for $DEPLOY_REF ($short)."
+    return 0
+  fi
+
+  if [ "$DEPLOY_RESTORE_DUMP" = 1 ]; then
+    find_restore_dump
+  fi
+  if [ "$installed" = 1 ]; then
+    drupal_baseline
+    before_changes
+  fi
+
   step "Checkout"
+  DEPLOY_CHANGED=1
   touch .git/deploy-unfinished
   DEPLOY_UNPROTECTED=1
   site_permissions u+w
@@ -403,6 +766,7 @@ main() {
   else
     git checkout --quiet --detach "$DEPLOY_SHA"
   fi
+  DEPLOY_CHECKED_OUT=1
   [ "$(git rev-parse HEAD)" = "$DEPLOY_SHA" ] || fail "The checkout did not reach $DEPLOY_SHA."
   # git can end a checkout with success and still leave a file it could not
   # replace.
@@ -416,7 +780,7 @@ main() {
   if [ "$DEPLOY_COMPOSER_DEV" != 1 ]; then
     composer_args+=(--no-dev)
   fi
-  COMPOSER_MEMORY_LIMIT=-1 with_composer_token composer "${composer_args[@]}"
+  COMPOSER_MEMORY_LIMIT=-1 limit composer with_composer_token composer "${composer_args[@]}"
   # Their last use: Drupal, npm and the commands run in this shell.
   unset DEPLOY_GITHUB_TOKEN DEPLOY_COMPOSER_TOKEN
 
@@ -426,7 +790,24 @@ main() {
       # database where the old one could not.
       installed=1
       rm -f .git/deploy-new
+      drupal_baseline
       before_changes
+    elif [ "$DEPLOY_RESTORE_DUMP" = 1 ] && [ ! -f .git/deploy-new ] && database_answers; then
+      # The import may be what lets the site start again (a deploy that
+      # stopped halfway through its update hooks): first the dump of the
+      # database as it is, without maintenance mode, which a site that does
+      # not start cannot take.
+      before_changes no-maintenance
+      restore_dump
+      restored=1
+      drupal_installed ||
+        fail "Drupal does not start after the import of ~/db-dumps/$DEPLOY_RESTORED either; run drush status on the server."
+      installed=1
+      drupal_baseline
+      if [ "$DEPLOY_MAINTENANCE" = 1 ]; then
+        step "Maintenance mode on"
+        drush maint:set 1
+      fi
     elif [ -f .git/deploy-new ]; then
       # The checkout is complete. Each stop of a new checkout leaves the site
       # folder writable for the settings and the installer.
@@ -456,8 +837,21 @@ main() {
     fi
   fi
 
+  if [ "$DEPLOY_RESTORE_DUMP" = 1 ] && [ "$restored" = 0 ]; then
+    restore_dump
+    # The imported log numbers its entries anew: errors count from here.
+    log_mark=$(newest_log_id)
+  fi
+
   step "drush deploy"
-  drush deploy --yes
+  limit drush_deploy vendor/bin/drush deploy --yes
+  if [ "$DEPLOY_CONFIG_CHANGES" != ignore ]; then
+    local left
+    if left=$(config_status) && [ -n "$left" ]; then
+      printf '%s\n' "$left" | head -n 30
+      echo "::warning::After drush deploy, configuration on ~/$DEPLOY_PATH still differs from the export: $(summary "$left")."
+    fi
+  fi
 
   if [ "$DEPLOY_DECOUPLED" = 1 ]; then
     step "drush turbo-core:setup"
@@ -473,7 +867,6 @@ main() {
       echo "::warning::The interface translations could not be updated. Run drush locale:check and locale:update later."
     fi
   fi
-
   if [ "$DEPLOY_DECOUPLED" = 1 ]; then
     step "Routing to the app"
     [ -f conf/routing.htaccess ] || fail "conf/routing.htaccess is missing."
@@ -516,8 +909,8 @@ main() {
     (
       cd "$DEPLOY_THEME"
       use_node .
-      npm ci --no-audit --no-fund --include=dev 9>&-
-      npm run "$DEPLOY_THEME_SCRIPT" 9>&-
+      limit theme npm ci --no-audit --no-fund --include=dev
+      limit theme npm run "$DEPLOY_THEME_SCRIPT"
     )
   fi
 
@@ -528,7 +921,8 @@ main() {
     while IFS= read -r command; do
       [ -n "$command" ] || continue
       echo "+ $command"
-      PATH="$dir/vendor/bin:$PATH" bash -c "$command" </dev/null 9>&-
+      # No input: the loop's lines would be read by a command that reads.
+      PATH="$dir/vendor/bin:$PATH" limit commands bash -c "$command" </dev/null
     done <<<"$DEPLOY_COMMANDS"
   fi
 
@@ -551,6 +945,8 @@ main() {
     # Its dumps may hold a half-changed database: the dump from before the
     # failed deploy has to stay.
     echo "This deploy took up an unfinished one: every dump stays."
+  elif [ "$DEPLOY_ROLLBACK" = 1 ]; then
+    echo "A rollback removes no dump."
   else
     local keep=$DEPLOY_DUMPS_KEEP dumps
     dumps=$(dumps_dir)
@@ -561,6 +957,8 @@ main() {
   fi
 
   rm -f .git/deploy-unfinished
+  step "Checks after the deploy"
+  checks_after
   echo "::endgroup::"
   echo "Deployed $DEPLOY_REF ($short) to ~/$DEPLOY_PATH."
 }

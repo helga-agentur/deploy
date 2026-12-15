@@ -4,8 +4,9 @@
 # Runs from the project's root: on GitHub Actions through action.yml, or on a
 # developer machine. Reads deploy.yml and checks every setting, then sends
 # server/drupal.sh (and for a decoupled project server/app.sh) over SSH to
-# each website, and checks the addresses. bin/notify reports the result to
-# Slack: on GitHub Actions as the action's last step, elsewhere when this
+# each website twice: first every website runs its checks, then each one
+# deploys. At the end it checks the addresses. bin/notify reports the result
+# to Slack: on GitHub Actions as the action's last step, elsewhere when this
 # script ends.
 #
 # Input, from environment variables:
@@ -18,6 +19,10 @@
 #   DEPLOY_COMPOSER_TOKEN  token with which Composer reads private packages
 #   DEPLOY_SLACK_TOKEN     Slack bot token, for a run outside GitHub Actions
 #   DEPLOY_STATE           file that keeps the failed step for bin/notify
+#   DEPLOY_ROLLBACK        true: the commit may be older than what the
+#                          websites run (see the README)
+#   DEPLOY_RESTORE_DUMP    true, with DEPLOY_ROLLBACK: each Drupal website
+#                          imports the dump from before the deploy it undoes
 #   DEPLOY_DRY_RUN         1: show what would run, connect nowhere
 # GitHub Actions sets GITHUB_*. Elsewhere the commit checked out is deployed;
 # it has to be pushed, because the servers fetch it from GitHub.
@@ -41,6 +46,9 @@ fi
 workdir=$(mktemp -d)
 agent_started=0
 config=""
+# Minutes per kind of server step (see the README); deploy.yml's timeouts
+# change them.
+default_timeouts='{"fetch": 10, "composer": 20, "dump": 30, "drush_deploy": 30, "drush": 10, "theme": 15, "commands": 15, "build": 20, "restart": 5}'
 
 # Sets the variable $1 from the environment's setting $2, else the top-level
 # one, else the default $3. A key that is there with an empty value (null)
@@ -132,6 +140,16 @@ check_website() {
   get_website user "$website" user ""
   [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] && [[ $user =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
     fail "A website of $environment in $config_file has no valid host or user."
+  jq -e '(.checks // []) | type == "array" and all(.[];
+      (type == "string" and test("^/[^[:space:]]*$")) or
+      (type == "object" and (keys - ["path", "status", "contains"] | length == 0)
+        and (.path | type == "string" and test("^/[^[:space:]]*$"))
+        and ((.status // 200) | type == "number" and . == floor and . >= 100 and . <= 599)
+        and ((.contains // "x") | type == "string" and . != "")))' <<<"$website" >/dev/null ||
+    fail "checks of $user@$host in $config_file must be a list of paths such as /user/login, or of maps with path and, if wanted, status (100 to 599) and contains (text)."
+  if jq -e '(.checks // []) | length > 0' <<<"$website" >/dev/null && ! jq -e '.url' <<<"$website" >/dev/null; then
+    fail "checks of $user@$host in $config_file need the website's url: the paths are checked below it."
+  fi
   # -F finds the host's lines by name; -l reads their keys (a key that YAML
   # folded over two lines is no key).
   ssh-keygen -F "$host" -f "$workdir/known_hosts" 2>/dev/null | ssh-keygen -l -f /dev/stdin >/dev/null 2>&1 ||
@@ -293,14 +311,15 @@ load_settings() {
   local unknown
   unknown=$(jq -r '
     ["tags", "app_dir", "docroot", "theme", "theme_script", "commands", "maintenance",
-      "composer_dev", "dumps_keep", "releases_keep"] as $settings
+      "composer_dev", "dumps_keep", "releases_keep", "older_code", "config_changes",
+      "status_report", "dev_modules", "timeouts"] as $settings
     | def extra($known): keys - $known | .[];
     ((keys | map(select(startswith("x-") | not))) - $settings - ["decoupled", "slack", "known_hosts", "environments"] | .[]),
     ((.slack | objects | extra(["channel", "notify"])) | "slack: \(.)"),
     (.environments | to_entries[] | .key as $env | .value | objects
       | ((extra($settings + ["drupal", "app"])) | "environments.\($env): \(.)"),
-        ((.drupal | arrays | .[] | objects | extra(["host", "user", "path", "url", "webroot", "links"])) | "environments.\($env).drupal: \(.)"),
-        ((.app | arrays | .[] | objects | extra(["host", "user", "port", "restart", "entry", "path", "url"])) | "environments.\($env).app: \(.)"))
+        ((.drupal | arrays | .[] | objects | extra(["host", "user", "path", "url", "webroot", "links", "checks"])) | "environments.\($env).drupal: \(.)"),
+        ((.app | arrays | .[] | objects | extra(["host", "user", "port", "restart", "entry", "path", "url", "checks"])) | "environments.\($env).app: \(.)"))
   ' <<<"$config" | head -n 5 | paste -sd ',' - | sed 's/,/, /g')
   [ -z "$unknown" ] || fail "$config_file has keys it does not know (misspelled?): $unknown."
 
@@ -314,6 +333,11 @@ load_settings() {
   check_type composer_dev 'type == "boolean"' 'true or false'
   check_type dumps_keep 'type == "number"' 'a number'
   check_type releases_keep 'type == "number"' 'a number'
+  check_type older_code 'type == "string"' 'stop or warn'
+  check_type config_changes 'type == "string"' 'stop, warn or ignore'
+  check_type status_report 'type == "string"' 'stop, warn or ignore'
+  check_type dev_modules 'type == "array" and all(.[]; type == "string")' 'a list of module names'
+  check_type timeouts 'type == "object" and all(.[]; type == "number" and . == floor and . >= 1 and . <= 1440)' 'a map of kinds of steps to minutes (whole numbers from 1 to 1440)'
 
   local default_tags=any
   case "$environment" in
@@ -325,6 +349,27 @@ load_settings() {
     stable | release | any) ;;
     *) fail "tags of $environment in $config_file must be stable, release or any, not \"$tags\"." ;;
   esac
+  # An environment that takes any commit, such as stage, expects a branch
+  # beside main now and then.
+  get_setting older_code older_code "$([ "$tags" = any ] && echo warn || echo stop)"
+  case "$older_code" in
+    stop | warn) ;;
+    *) fail "older_code of $environment in $config_file must be stop or warn, not \"$older_code\"." ;;
+  esac
+  get_setting config_changes config_changes warn
+  get_setting status_report status_report warn
+  local name
+  for name in config_changes status_report; do
+    case "${!name}" in
+      stop | warn | ignore) ;;
+      *) fail "$name of $environment in $config_file must be stop, warn or ignore, not \"${!name}\"." ;;
+    esac
+  done
+  local timeouts_setting
+  get_setting timeouts_setting timeouts "{}"
+  name=$(jq -r --argjson defaults "$default_timeouts" '(. // {}) | keys - ($defaults | keys) | join(", ")' <<<"${timeouts_setting:-null}")
+  [ -z "$name" ] || fail "timeouts in $config_file knows no step \"$name\" (only $(jq -r 'keys_unsorted | join(", ")' <<<"$default_timeouts"))."
+  timeouts=$(jq -r --argjson defaults "$default_timeouts" '$defaults + (. // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")' <<<"${timeouts_setting:-null}")
 
   get_setting app_dir app_dir nextjs
   relative_path "$app_dir" || fail "app_dir in $config_file must be a plain relative path (see the README)."
@@ -362,6 +407,11 @@ load_settings() {
   if [ "$environment" = production ]; then
     is_production=true
   fi
+  get_setting dev_modules dev_modules "$([ "$is_production" = true ] && echo "devel devel_generate devel_kint_extras kint webprofiler upgrade_status stage_file_proxy")"
+  dev_modules=$(tr '\n' ' ' <<<"$dev_modules" | tr -s ' ' | sed 's/^ //; s/ $//')
+  for name in $dev_modules; do
+    [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || fail "dev_modules in $config_file: \"$name\" is no module's machine name."
+  done
   get_flag maintenance maintenance "$is_production"
   get_flag composer_dev composer_dev false
   get_setting dumps_keep dumps_keep "$([ "$is_production" = true ] && echo 2 || echo 1)"
@@ -442,6 +492,42 @@ check_ref() {
   esac
 }
 
+# Whether composer.lock belongs to composer.json in the commit: composer
+# validate, where Composer is installed (GitHub's runners have it). A lock
+# file that lacks a package of composer.json, or is older than it, makes
+# composer install on the servers install something other than meant.
+check_lock_file() {
+  in_commit composer.json || fail "composer.json is not in the commit."
+  in_commit composer.lock ||
+    fail "composer.lock is not in the commit: composer install would choose the packages anew on each server. Commit it."
+  if ! command -v composer >/dev/null 2>&1; then
+    say "Composer is not installed here: composer.lock was not compared with composer.json."
+    return 0
+  fi
+  mkdir -p "$workdir/composer"
+  commit_file composer.json >"$workdir/composer/composer.json"
+  commit_file composer.lock >"$workdir/composer/composer.lock"
+  local output code=0
+  output=$(composer validate --no-check-publish --no-check-all --no-interaction --no-plugins --no-ansi \
+    "$workdir/composer/composer.json" 2>&1) || code=$?
+  # Without --strict, warnings alone end with 0: 1 is Composer failing,
+  # such as on JSON it cannot read.
+  if [ "$code" != 0 ]; then
+    printf '%s\n' "$output"
+    fail "composer validate finds errors in composer.json or composer.lock (above), such as a lock file that is not up to date: run composer update for the packages it names, or composer update --lock, and commit composer.lock."
+  fi
+  say "composer.lock belongs to composer.json."
+}
+
+# Prints 1 for true, 0 for false or nothing; fails on another value.
+flag_value() {
+  case "$1" in
+    "" | false | 0) echo 0 ;;
+    true | 1) echo 1 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Appends "export NAME=value" to $remote_env.
 add_env() {
   remote_env+=$(printf 'export %s=%q' "$1" "$2")$'\n'
@@ -458,6 +544,11 @@ build_env() {
   add_env DEPLOY_SHA "$sha"
   add_env DEPLOY_REF "$ref_name"
   add_env DEPLOY_DECOUPLED "$decoupled"
+  add_env DEPLOY_ROLLBACK "$rollback"
+  add_env DEPLOY_OLDER_CODE "$older_code"
+  add_env DEPLOY_TIMEOUTS "$timeouts"
+  add_env DEPLOY_ACTOR "$actor"
+  add_env DEPLOY_RUN_URL "$run_url"
   if [ "$kind" = drupal ]; then
     add_env DEPLOY_APP_PORT "$app_port"
     get_website value "$website" path web
@@ -474,6 +565,10 @@ build_env() {
     add_env DEPLOY_THEME_SCRIPT "$theme_script"
     add_env DEPLOY_COMMANDS "$commands"
     add_env DEPLOY_CRON "$cron_jobs"
+    add_env DEPLOY_RESTORE_DUMP "$restore_dump"
+    add_env DEPLOY_CONFIG_CHANGES "$config_changes"
+    add_env DEPLOY_STATUS_REPORT "$status_report"
+    add_env DEPLOY_DEV_MODULES "$dev_modules"
   else
     value=$(jq -r '.port | floor | tostring' <<<"$website")
     add_env DEPLOY_APP_PORT "$value"
@@ -488,17 +583,35 @@ build_env() {
   fi
 }
 
-# Deploys one website. $1 the website as JSON, $2 drupal or app.
+# Keeps the warnings of the log $1 for the Slack message.
+keep_warnings() {
+  grep -a '^::warning::' "$1" | LC_ALL=C sed -e 's/^::warning:://' -e 's/\r$//' >>"$workdir/warnings" || true
+  if [ -s "$workdir/warnings" ]; then
+    state_set warnings "$(cat "$workdir/warnings")"
+  fi
+}
+
+# Runs the server script on one website. $1 the website as JSON, $2 drupal
+# or app, $3 check (the checks only, before any website changes) or deploy.
 deploy_website() {
-  local website=$1 kind=$2 host user target
+  local website=$1 kind=$2 phase=$3 host user target
   get_website host "$website" host ""
   get_website user "$website" user ""
   target="$user@$host"
   build_env "$website" "$kind"
+  add_env DEPLOY_PHASE "$phase"
   state_set failed_at "$target"
 
   say ""
-  say "== $target: $kind"
+  if [ "$phase" = check ]; then
+    if [ "$dry_run" = 1 ]; then
+      say "Would check $target ($kind) before any website changes."
+      return
+    fi
+    say "== $target: $kind, checks"
+  else
+    say "== $target: $kind"
+  fi
   if [ "$dry_run" = 1 ]; then
     printf '%s' "$remote_env"
     say "DEPLOY_GITHUB_TOKEN: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "set, not exported" || echo "not set")"
@@ -509,7 +622,7 @@ deploy_website() {
     return
   fi
 
-  local log="$workdir/$kind-$user.log"
+  local log="$workdir/$kind-$target-$phase.log"
   if {
     # A login profile with "set -a" would export every variable that
     # follows, the tokens and the functions' own included.
@@ -524,8 +637,10 @@ deploy_website() {
     cat "$package_dir/server/common.sh" "$package_dir/server/$kind.sh"
     printf '\nmain\nexit $?\n'
   } | ssh "${ssh_options[@]}" -- "$target" 'bash -l -s' 2>&1 | tee "$log"; then
+    keep_warnings "$log"
     return
   fi
+  keep_warnings "$log"
   local last_step reason
   last_step=$(grep -a '^::group::' "$log" | tail -n 1 | LC_ALL=C sed 's/^::group:://' || true)
   state_set failed_at "$target${last_step:+, step \"$last_step\"}"
@@ -543,21 +658,45 @@ deploy_website() {
   exit 1
 }
 
-# Requests an address until it answers: below 400, or 401 for a site behind
-# a password. Redirects are followed.
+# Whether the HTTP status $1 is the one wanted: $2, else below 400, or 401
+# for a site behind a password.
+status_ok() {
+  if [ -n "$2" ]; then
+    [ "$1" = "$2" ]
+  else
+    [ "$1" = 401 ] || { [ "$1" != 000 ] && [ "$1" -lt 400 ]; }
+  fi
+}
+
+# Requests an address until it answers as it should (see status_ok), with
+# the text $3 in the answer when given; {commit} and {short} in it stand for
+# the deployed commit. Redirects are followed. The requests warm the caches
+# of the pages too.
 check_url() {
-  local url=$1 code=000 curl_exit=0 try
+  local url=$1 want=${2:-} contains=${3:-} code=000 curl_exit=0 found=1 try
+  local commit_mark='{commit}' short_mark='{short}'
+  contains=${contains//$commit_mark/$sha}
+  contains=${contains//$short_mark/${sha:0:7}}
   state_set failed_at "the check of $url"
   if [ "$dry_run" = 1 ]; then
-    say "Would check $url."
+    say "Would check $url${want:+ for $want}${contains:+, containing \"$contains\"}."
     return
+  fi
+  # Redirects are followed, unless the check asks for one.
+  local -a follow=(-L)
+  if [[ $want == 3?? ]]; then
+    follow=()
   fi
   for try in 1 2 3 4 5; do
     # A curl that fails keeps the code of the last redirect: no answer.
     curl_exit=0
-    code=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 30 "$url") || curl_exit=$?
-    if [ "$curl_exit" = 0 ] && { [ "$code" = 401 ] || { [ "$code" != 000 ] && [ "$code" -lt 400 ]; }; }; then
-      say "$url answers with $code."
+    found=1
+    code=$(curl -s ${follow[@]+"${follow[@]}"} -o "$workdir/answer" -w '%{http_code}' --max-time 30 "$url") || curl_exit=$?
+    if [ -n "$contains" ] && ! grep -qF -- "$contains" "$workdir/answer" 2>/dev/null; then
+      found=0
+    fi
+    if [ "$curl_exit" = 0 ] && [ "$found" = 1 ] && status_ok "$code" "$want"; then
+      say "$url answers with $code${contains:+, containing \"$contains\"}."
       return
     fi
     sleep 5
@@ -565,7 +704,10 @@ check_url() {
   if [ "$curl_exit" != 0 ]; then
     fail "$url gives no answer (curl exit code $curl_exit, after HTTP $code; 47: too many redirects, 6: host not found, 60: certificate)."
   fi
-  fail "$url answers with $code."
+  if status_ok "$code" "$want"; then
+    fail "$url answers with $code, but without \"$contains\"."
+  fi
+  fail "$url answers with $code${want:+, not $want}."
 }
 
 on_exit() {
@@ -590,12 +732,30 @@ trap on_exit EXIT
 [ -n "$environment" ] || fail "DEPLOY_ENVIRONMENT is not set."
 command -v jq >/dev/null 2>&1 || fail "jq is missing."
 
+rollback=$(flag_value "${DEPLOY_ROLLBACK:-}") || fail "rollback must be true or false, not \"${DEPLOY_ROLLBACK:-}\"."
+restore_dump=$(flag_value "${DEPLOY_RESTORE_DUMP:-}") || fail "restore-dump must be true or false, not \"${DEPLOY_RESTORE_DUMP:-}\"."
+if [ "$restore_dump" = 1 ] && [ "$rollback" = 0 ]; then
+  fail "restore-dump needs rollback: it brings back the database from before the deploy that the rollback undoes."
+fi
+
 resolve_ref
 load_config
 load_settings
 check_ref
+check_lock_file
+
+# Who started the deploy and where its log is, for the records on the
+# websites.
+actor=${GITHUB_ACTOR:-"$(id -un 2>/dev/null || echo someone) (from a machine)"}
+run_url=""
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  run_url="${GITHUB_SERVER_URL:-https://github.com}/$repository/actions/runs/$GITHUB_RUN_ID"
+fi
 
 say "Deploying $repository at $ref_name (${sha:0:7}) to $environment."
+if [ "$rollback" = 1 ]; then
+  say "Rollback: older code may replace newer code on the websites$([ "$restore_dump" = 1 ] && echo "; each Drupal website gets back the dump from before the deploy it undoes")."
+fi
 say "Decoupled: $([ "$decoupled" = 1 ] && echo "yes, app in $app_dir/" || echo no)."
 say "The servers fetch with: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "a token" || echo "their deploy keys")."
 if [ -n "$cron_jobs" ]; then
@@ -619,18 +779,25 @@ if [ "$dry_run" != 1 ]; then
   )
 fi
 
-for website in "${drupal_sites[@]}"; do
-  deploy_website "$website" drupal
-done
-for website in ${app_sites[@]+"${app_sites[@]}"}; do
-  deploy_website "$website" app
+# Every website runs its checks before the first one changes.
+for phase in check deploy; do
+  for website in "${drupal_sites[@]}"; do
+    deploy_website "$website" drupal "$phase"
+  done
+  for website in ${app_sites[@]+"${app_sites[@]}"}; do
+    deploy_website "$website" app "$phase"
+  done
 done
 
-while IFS= read -r url; do
-  if [ -n "$url" ]; then
-    check_url "$url"
-  fi
-done < <(jq -r --arg decoupled "$decoupled" '.drupal[].url // empty, (if $decoupled == "1" then .app[]?.url // empty else empty end)' <<<"$config_env")
+# Each website's url, then the paths of its checks below it.
+while IFS= read -r check; do
+  check_url "$(jq -r .url <<<"$check")" "$(jq -r .status <<<"$check")" "$(jq -r .contains <<<"$check")"
+done < <(jq -c --arg decoupled "$decoupled" '
+  (.drupal[], (if $decoupled == "1" then .app[]? else empty end)) | select(.url)
+  | (.url | rtrimstr("/")) as $base
+  | {url: .url, status: "", contains: ""},
+    (.checks // [] | .[] | if type == "string" then {path: .} else . end
+      | {url: ($base + .path), status: (.status // "" | tostring), contains: (.contains // "")})' <<<"$config_env")
 
 state_set failed_at ""
 say ""

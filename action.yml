@@ -28,6 +28,14 @@ inputs:
     description: Path of the config file.
     required: false
     default: deploy.yml
+  rollback:
+    description: true deploys the commit also where the websites run newer code, and an app release of that commit that is still kept starts again without a build. For going back to an older tag; leave it false otherwise.
+    required: false
+    default: "false"
+  restore-dump:
+    description: With rollback, true makes each Drupal website import the dump taken before the deploy being undone, before drush deploy. What reached the database since that dump is lost.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -56,6 +64,8 @@ runs:
         # Without the App, Composer gets the job's token, unless the server
         # has a GitHub token of its own for Composer.
         DEPLOY_COMPOSER_TOKEN: ${{ steps.token.outputs.token }}
+        DEPLOY_ROLLBACK: ${{ inputs.rollback }}
+        DEPLOY_RESTORE_DUMP: ${{ inputs.restore-dump }}
         DEPLOY_STATE: ${{ runner.temp }}/drupal-deploy-state
       run: exec bash "$GITHUB_ACTION_PATH/bin/deploy"
 
@@ -69,4 +79,5 @@ runs:
         DEPLOY_STATE: ${{ runner.temp }}/drupal-deploy-state
         DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         DEPLOY_TOKEN_OUTCOME: ${{ steps.token.outcome }}
+        DEPLOY_ROLLBACK: ${{ inputs.rollback }}
       run: bash "$GITHUB_ACTION_PATH/bin/notify"

@@ -11,9 +11,30 @@ The action runs on GitHub Actions in the project's checkout. It reads the
 project's `deploy.yml` and checks every setting, the tag rule and the files
 the deploy needs from the project (the app folder, the routing file, the
 theme folder, the targets of links, the cron jobs, a host key for every
-server) before it connects anywhere. Then it sends the deploy scripts in `server/` over SSH
-to each website of the environment and checks the addresses. Its last step
-posts to Slack, also after a failed step or a cancel.
+server, a `composer.lock` that `composer validate` finds up to date with
+`composer.json` where the runner has Composer, as GitHub's Ubuntu runners
+do) before it connects anywhere. Then it sends the deploy scripts in
+`server/` over SSH to each website of the environment, twice: first every
+website fetches the commit and runs the checks below that change nothing,
+and only when all of them pass does the first website change. Then it
+checks the addresses and the paths of `checks`. Its last step posts to
+Slack, also after a failed step or a cancel.
+
+Before any website changes, each Drupal website says what runs there (see
+[What the servers keep](#what-the-servers-keep)) and stops the deploy if:
+
+- the commit does not contain the one the website runs (it is older, or
+  on a branch beside it): its code would meet a database that newer update
+  hooks may have changed (`older_code`; a [rollback](#rollback) goes on);
+- its PHP or a PHP extension does not meet what `composer.lock` requires
+  (`composer check-platform-reqs`);
+- nvm cannot switch to the Node.js version of the theme's `.nvmrc` (or of
+  the project's, when there are `commands`);
+- configuration was changed on the site since the last deploy, which
+  `drush deploy` would overwrite (`config_changes: stop`; by default a
+  warning), compared with what still differed after the last deploy, so
+  that Drupal's own changes (such as translations) do not count;
+- a rollback with `restore-dump` finds no complete dump to import.
 
 On each Drupal website, in the checkout in the website's home:
 
@@ -34,12 +55,17 @@ On each Drupal website, in the checkout in the website's home:
    fix; if Drupal still does not start then, the deploy stops there.
 2. Maintenance mode on (production by default), then a database dump
    (`drush sql:dump --gzip`) into `~/db-dumps`, readable by the website's
-   user only.
+   user only. The dump counts only when gzip reads it to its end, it is not
+   near empty, and a dump of mysqldump, MariaDB or pg_dump ends with their
+   last line; otherwise the deploy stops before the checkout, and
+   maintenance mode goes off again (unless it was on before).
 3. Lifts Drupal's write protection of the site folders (`web/sites/*` with
    a `settings.php`) and their `settings.php`, `settings.local.php` and
    `services.yml`, checks out the commit (and that it left no file behind),
-   `composer install --no-dev --optimize-autoloader`.
-4. `drush deploy`; for a decoupled project `drush turbo-core:setup`; where
+   `composer install --no-dev --optimize-autoloader`. A rollback with
+   `restore-dump` imports its dump here.
+4. `drush deploy` (a warning names configuration that still differs from
+   the export after it); for a decoupled project `drush turbo-core:setup`; where
    Locale is on, `drush locale:check` and `drush locale:update` (a failure
    there is a warning: localize.drupal.org being down must not keep the site
    offline).
@@ -53,6 +79,12 @@ On each Drupal website, in the checkout in the website's home:
    (also when a failed deploy left it on), `drush cache:rebuild`, the
    jobs of `conf/crontab` in the website's crontab (see
    [Cron jobs](#cron-jobs)), old dumps removed.
+8. Checks what the deploy left: errors (also critical ones and alerts)
+   that Drupal logged since it began (dblog), errors of the status report that it did not have before
+   (`status_report`: a warning by default, or a failed deploy), and
+   development modules that are on (`dev_modules`). Each is a warning, as
+   the site runs the new code by then; `status_report: stop` fails the
+   deploy instead.
 
 The deploy changes no tracked file: what differs per environment comes
 from the environment (settings that read environment variables, Config
@@ -70,7 +102,9 @@ still stop it) and removes no dump: the dump from before the failed deploy
 stays. When the code of such a deploy could not reach the database, the
 dump and maintenance mode come right after `composer install`.
 
-On each app website, after all Drupal websites:
+On each app website, after all Drupal websites (its checks, the order of
+the code and the Node.js version of the app's `.nvmrc`, run with the
+others before any change):
 
 1. Fetches the commit into `~/app/repository.git`, unpacks `nextjs/` into a
    new folder in `~/app/releases/` and links the files of `~/app/shared/`
@@ -89,9 +123,15 @@ On each app website, after all Drupal websites:
    releases that ran and removes builds that failed, were rolled back or did
    not finish.
 
+A [rollback](#rollback) to a commit whose release is still kept and ran
+before switches to that release and restarts it, without a fetch or a
+build.
+
 A failed step stops the deploy: later websites are not touched, a site in
 maintenance mode stays in it, and Slack names the website, the step and the
-error (or the last line composer, drush or npm printed). A lock keeps two
+error (or the last line composer, drush or npm printed). A step that runs
+longer than its limit (`timeouts`) is stopped and fails the deploy. The
+Slack message lists the first three warnings, too. A lock keeps two
 deploys off one website.
 
 ## Set up a project
@@ -99,7 +139,8 @@ deploys off one website.
 1. Copy [examples/release.yml](examples/release.yml) to
    `.github/workflows/release.yml`. It deploys stage on a push to `main`,
    integration on a published pre-release, and production when started by
-   hand on a stable tag `vX.Y.Z`. A tag can be moved by whoever may push to
+   hand on a stable tag `vX.Y.Z`; started by hand, it also takes a
+   [rollback](#rollback). A tag can be moved by whoever may push to
    this repository: pin a commit
    (`helga-agentur/drupal-deploy@<sha> # v0.4.0`) for a fixed version.
 2. Write `deploy.yml` in the project's root: start from
@@ -199,17 +240,22 @@ does not name is refused, except at the top a key that starts with `x-`
 | `slack.notify` | `[integration, production]` | Environments that report to Slack. |
 | `known_hosts` | required | Host keys of the servers, lines as `ssh-keyscan -t ed25519 <host>` prints them (a list, or a block of lines). Check them against a known source. |
 | `maintenance` | `true` on production | Maintenance mode during the deploy. |
-| `dumps_keep` | `2` on production, else `1` | Database dumps kept per checkout in `~/db-dumps`. A deploy that takes up an unfinished one removes none. |
+| `dumps_keep` | `2` on production, else `1` | Database dumps kept per checkout in `~/db-dumps`. A deploy that takes up an unfinished one removes none, nor does a rollback. |
 | `composer_dev` | `false` | `true` installs `require-dev` on the servers too. |
 | `theme` | none | Theme folder: `npm ci`, then `npm run <theme_script>`, with the `.nvmrc` there if any. Its `package.json` with that script and `package-lock.json` have to be in the commit. |
 | `theme_script` | `live` | npm script of the theme build. |
 | `commands` | none | Commands run in the checkout at the end, one per line or a list, with `vendor/bin` and nvm's Node.js in `PATH`. |
 | `tags` | `stable` for production, `release` for integration, else `any` | The tag rule: `stable` takes only `vX.Y.Z`, `release` also `vX.Y.Z-suffix`, `any` every commit. |
+| `older_code` | `warn` where `tags` is `any`, else `stop` | A website that runs code the commit does not contain (older code, or a branch beside it): `stop` stops the deploy before any change, `warn` goes on with a warning. A [rollback](#rollback) goes on either way. |
+| `config_changes` | `warn` | Configuration changed on a Drupal site since the last deploy, which `drush deploy` overwrites: `stop` stops the deploy before any change, `warn` warns, `ignore` does not check. |
+| `status_report` | `warn` | Errors of Drupal's status report that it did not have before the deploy: `stop` fails the deploy (the site runs the new code then), `warn` warns, `ignore` does not check. |
+| `dev_modules` | on production: `devel`, `devel_generate`, `devel_kint_extras`, `kint`, `webprofiler`, `upgrade_status`, `stage_file_proxy`; else none | Modules that warn when they are on after the deploy: a list of machine names. |
+| `timeouts` | `fetch: 10`, `composer: 20`, `dump: 30`, `drush_deploy: 30`, `drush: 10`, `theme: 15`, `commands: 15`, `build: 20`, `restart: 5` | Minutes a kind of step may run before it is stopped and the deploy fails; a map that changes some of them. `dump` also covers the import of `restore-dump`, `drush` every other Drush call, `commands` each command, `build` the app's `npm ci` and build, `restart` the app's restart. |
 | `docroot` | `web` | Drupal's folder in the checkout. |
 | `app_dir` | `nextjs` | The app's folder in the repository, with `package.json` (a `build` script) and `package-lock.json`. |
 | `releases_keep` | `3` | Finished app releases kept. |
-| `environments.<name>.drupal` | required | The Drupal websites, each with `host`, `user`, `path` (checkout in the home, default `web`), `url` (checked at the end: it has to answer below 400, or 401 behind a password), `webroot` (decoupled: default `www`, outside the checkout), `links` (link in the home: file in the checkout; no link in the checkout, the web root or another link). |
-| `environments.<name>.app` | decoupled: required | The app websites, each with `host`, `user`, `port` (1 to 65535), `restart` (command that stops the running app and starts it anew; a reload that keeps the port open, such as `pm2 reload` in cluster mode, never passes the check), `entry` (start file in the home that the daemon runs, default `app.js`, outside `path`), `path` (default `app`), `url`. The Drupal websites' routing uses the first app website's port: it changes with the Drupal deploy, before the app's, so a new port leaves the site without its app until the app's deploy is through (deploy such a change while you watch, and again if the app's deploy fails). |
+| `environments.<name>.drupal` | required | The Drupal websites, each with `host`, `user`, `path` (checkout in the home, default `web`), `url` (checked at the end: it has to answer below 400, or 401 behind a password), `checks` (paths below `url` checked after it, with the same rule: a path such as `/user/login`, or a map with `path`, `status` (the code it has to answer with; redirects are followed unless it is a 3xx) and `contains` (text the answer has to hold; `{commit}` and `{short}` become the deployed commit), such as `{ path: /api/version, contains: "{short}" }`), `webroot` (decoupled: default `www`, outside the checkout), `links` (link in the home: file in the checkout; no link in the checkout, the web root or another link). |
+| `environments.<name>.app` | decoupled: required | The app websites, each with `host`, `user`, `port` (1 to 65535), `restart` (command that stops the running app and starts it anew; a reload that keeps the port open, such as `pm2 reload` in cluster mode, never passes the check), `entry` (start file in the home that the daemon runs, default `app.js`, outside `path`), `path` (default `app`), `url`, `checks` (as for Drupal). The Drupal websites' routing uses the first app website's port: it changes with the Drupal deploy, before the app's, so a new port leaves the site without its app until the app's deploy is through (deploy such a change while you watch, and again if the app's deploy fails). |
 
 Paths (`path`, `webroot`, `entry`, `docroot`, `app_dir`, `theme`, `links`)
 are plain and relative: names of letters, digits, `.`, `_` and `-`, joined
@@ -254,6 +300,66 @@ stays, such as the hoster's own lines. When the project removes its jobs,
 the next deploy removes the marked lines. A job that the crontab has
 outside the marks (Drupal's cron set up by hand or by the hoster) runs in
 addition: remove it.
+
+## Rollback
+
+Going back to an older tag is a deploy of that tag as a rollback: start the
+workflow by hand, "Use workflow from" the older tag, with the environment
+and `rollback` ticked ([examples/release.yml](examples/release.yml) has
+the inputs). Without `rollback`, a commit that does not contain the one a
+website runs stops the deploy where `older_code` is `stop`, as on
+production and integration by default.
+
+The run uses the workflow file and the action of that tag: a tag from
+before the project's workflow had the `rollback` input cannot be rolled
+back to this way. [From a machine](#run-it-from-a-machine), with
+`DEPLOY_ROLLBACK=1`, any commit can.
+
+On each Drupal website, a rollback is a deploy: maintenance mode, a dump,
+the checkout, `composer install`, `drush deploy`. The database stays as it
+is, so what the newer code's update hooks changed stays changed, and the
+older code may not work with it. With `restore-dump` ticked as well, each
+Drupal website imports a dump from its history (`drush sql:drop`, then the
+dump), after `composer install` and before `drush deploy`: the one taken
+when the website last left the commit it goes back to, which holds the
+database as it was under that code; for a commit that never ran there,
+the one taken before the deploy that brought the code it runs now. What
+reached the database since that dump (content, users, submissions) is
+lost; the database until then is in the dump that the rollback takes
+first. The checks before any change stop the deploy when a website has no
+such dump, or it is gone (`dumps_keep`) or not complete, and the check of
+changed configuration is left out. A rollback removes no dump.
+
+When Drupal does not start with the rollback's code (a deploy that stopped
+halfway through its update hooks), the import comes right after `composer
+install`, before maintenance mode, which a site that does not start
+cannot take. A rollback that stops during or after its import leaves the
+website on its commit: run it again, and it imports the same dump.
+
+On each app website, a rollback switches to the release of the commit that
+ran before and is still kept (`releases_keep`), without a fetch or a build;
+with none kept, it builds the commit as any deploy does.
+
+## What the servers keep
+
+In `~/.deploy` of each website's user, per checkout (named after its
+`path`, each `/` as `-`):
+
+- `<path>.revision`: what runs, as `key=value` lines: `commit`, `ref`,
+  `environment`, `deployed` (UTC), `by` (the GitHub user who started the
+  run, or the user of the machine), `run` (the link to the workflow run),
+  `kind` (`deploy` or `rollback`) and `result` (`ok`, or the step a deploy
+  failed at after its checkout).
+- `<path>.history`: a line per deploy that changed something, its columns
+  separated by tabs: started, finished, kind, result, commit, ref, from
+  (the commit that ran before), dump (the one taken before the changes, in
+  `~/db-dumps`), restored (the dump a rollback imported, or began to), by,
+  run.
+- `<path>.config-status`: the configuration that still differed from the
+  export after the last deploy, for the next one's check.
+
+Each app release holds a `.deploy-revision` with the commit and ref it was
+built from and when.
 
 ## OpsOne Managed Server
 
@@ -314,7 +420,9 @@ fetch the project with their deploy keys (one per website user, and
 gives Composer a token. Give both only a fine-grained token that reads the
 repositories needed and expires soon, never the token of your own account:
 the servers' Composer scripts and plugins get it. With
-`DEPLOY_SLACK_TOKEN`, the result goes to Slack.
+`DEPLOY_SLACK_TOKEN`, the result goes to Slack. `DEPLOY_ROLLBACK=1` makes
+it a [rollback](#rollback), and `DEPLOY_RESTORE_DUMP=1` adds the import
+of the dumps.
 
 ## Moving a project to it
 
@@ -346,8 +454,9 @@ deploy workflows (`release-*.yml`, `deploy-ssh.yml`, `slack-notify.yml`,
   from the move until that deploy ran.
 - Git submodules, a committed `composer.phar`, `mysqldump` with `.cnf`
   files: not used.
-- Restoring a database: by hand from `~/db-dumps`. Going back to older code
-  is a deploy of the older tag.
+- Going back to older code and its database: a [rollback](#rollback),
+  with `restore-dump`. Any other dump of `~/db-dumps` by hand: `drush
+  sql:drop`, then `gzip -dc <dump> | drush sql:cli`.
 
 Check that the site runs without `require-dev` first, or set
 `composer_dev: true`.
@@ -357,7 +466,10 @@ Check that the site runs without `require-dev` first, or set
 `bash test/dry-run.sh` checks config reading, the decoupled detection, the
 tag rule and the values for the servers without connecting anywhere.
 `bash test/crontab.sh` checks the cron jobs step with a stand-in `crontab`,
-and runs the written jobs as cron does.
+and runs the written jobs as cron does. `bash test/server.sh` checks the
+order of commits, the check of a dump, the records and the dump a rollback
+restores, the time limits, and the checks of changed configuration and of
+the status report, with a stand-in Drush.
 
 ## License
 

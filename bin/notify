@@ -10,7 +10,9 @@
 #   DEPLOY_SLACK_TOKEN    Slack bot token; without it nothing is posted
 #   DEPLOY_OUTCOME        success, failure, cancelled or skipped
 #   DEPLOY_TOKEN_OUTCOME  outcome of the step that creates the GitHub token
-#   DEPLOY_STATE          file in which bin/deploy kept the failed step
+#   DEPLOY_STATE          file in which bin/deploy kept the failed step and
+#                         the warnings of the websites
+#   DEPLOY_ROLLBACK       true: the deploy was a rollback
 #   DEPLOY_DRY_RUN        1: show the message, post nothing
 
 set -euo pipefail
@@ -25,6 +27,7 @@ state_file=$(mktemp)
 trap 'rm -f "$state_file"' EXIT
 failed_at=""
 reason=""
+warnings=""
 if [ -n "${DEPLOY_STATE:-}" ] && [ -s "$DEPLOY_STATE" ]; then
   # shellcheck disable=SC1090
   . "$DEPLOY_STATE"
@@ -58,7 +61,11 @@ escape() {
   printf '%s' "$1" | LC_ALL=C sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
 }
 
-text="$icon *$word:* Deploy of $(escape "$repository"), $(escape "$ref_name") (${sha:0:7}), to $(escape "$environment")"
+kind=Deploy
+case "${DEPLOY_ROLLBACK:-}" in
+  true | 1) kind=Rollback ;;
+esac
+text="$icon *$word:* $kind of $(escape "$repository"), $(escape "$ref_name") (${sha:0:7}), to $(escape "$environment")"
 if [ -n "${GITHUB_ACTOR:-}" ]; then
   text+=" by $(escape "$GITHUB_ACTOR")"
 fi
@@ -68,6 +75,18 @@ if [ "$word" != SUCCESS ]; then
   fi
   if [ -n "$reason" ]; then
     text+=$'\n'"$(escape "$reason")"
+  fi
+fi
+# The checks that only warn (older code, changed configuration, the status
+# report, logged errors): the first three, and how many there are.
+if [ -n "$warnings" ]; then
+  count=$(grep -c . <<<"$warnings" || true)
+  text+=$'\n'"Warnings ($count):"
+  while IFS= read -r line; do
+    text+=$'\n'"• $(escape "$line")"
+  done < <(grep . <<<"$warnings" | head -n 3)
+  if [ "$count" -gt 3 ]; then
+    text+=$'\n'"… and $((count - 3)) more in the run log."
   fi
 fi
 server=${GITHUB_SERVER_URL:-https://github.com}

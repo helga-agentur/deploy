@@ -20,6 +20,12 @@ failed=0
 ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/key_a" && key_a=$(cut -d' ' -f2 "$work/key_a.pub")
 ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/key_b" && key_b=$(cut -d' ' -f2 "$work/key_b.pub")
 
+# A composer.lock that belongs to the fixtures' composer.json (its
+# content-hash), with the packages given as JSON.
+lock_file() {
+  printf '{"content-hash": "278760b3bec1b64af55cd1a18f958556", "packages": [%s], "packages-dev": []}\n' "${1:-}"
+}
+
 # A project folder with deploy.yml from the given text, a theme folder and
 # the files a decoupled project and links need.
 project() {
@@ -30,6 +36,7 @@ project() {
   local text=${2//ssh-ed25519 AAAA/ssh-ed25519 $key_a}
   printf '%s\n' "${text//ssh-ed25519 BBBB/ssh-ed25519 $key_b}" >"$dir/deploy.yml"
   echo '{"name": "example/site"}' >"$dir/composer.json"
+  lock_file >"$dir/composer.lock"
   echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/conf/routing.htaccess"
   echo 'max_input_vars = 4000' >"$dir/conf/php.ini"
   if grep -q '^decoupled: true' <<<"$2"; then
@@ -129,7 +136,7 @@ environments:
 mkdir -p "$decoupled/nextjs"
 echo '{"scripts": {"build": "next build"}}' >"$decoupled/nextjs/package.json"
 echo '{}' >"$decoupled/nextjs/package-lock.json"
-echo '{"packages": [{"name": "helga-agentur/turbo-next"}]}' >"$decoupled/composer.lock"
+lock_file '{"name": "helga-agentur/turbo-next", "version": "1.0.0", "type": "library"}' >"$decoupled/composer.lock"
 
 out=$(run "$decoupled" integration tag v0.1.0-beta.2)
 expect "decoupled: found" "$out" '^Decoupled: yes, app in nextjs/\.$'
@@ -147,7 +154,7 @@ out=$(run "$decoupled" integration tag v0.1.0)
 expect "decoupled: switched off in config" "$out" '^Decoupled: no\.$'
 expect_not "decoupled off: no app deploy" "$out" ': app$'
 
-rm "$decoupled/composer.lock"
+lock_file >"$decoupled/composer.lock"
 sed -i.bak 's/^decoupled: false$/decoupled: auto/' "$decoupled/deploy.yml"
 out=$(run "$decoupled" integration tag v0.1.0)
 expect "auto: app websites without the framework in composer.lock are refused" "$out" 'integration in deploy.yml lists app websites, but the project does not look decoupled'
@@ -379,7 +386,7 @@ environments:
     drupal: [ { host: h, user: d } ]')
 git -C "$local_run" init -q
 echo '<?php' >"$local_run/web/index.php"
-git -C "$local_run" add web/index.php
+git -C "$local_run" add web/index.php composer.json composer.lock
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m one
 git -C "$local_run" remote add origin https://x-access-token:ghp_secret@github.com/acme/site.git
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage bash "$package_dir/bin/deploy" 2>&1) || true)
@@ -717,6 +724,171 @@ environments:
   out=$(run "$octal" stage branch main)
   expect "Ruby: a tagged number is refused" "$out" 'use no tags such as !!int'
 fi
+
+# The checks before and after a deploy, the time limits and the rollback.
+out=$(run "$plain" stage branch main)
+expect "every website is checked before the first deploys" "$out" '^Would check two-stage@h \(drupal\) before any website changes\.$'
+expect_not "the checks come first" "$(sed -n '/^== one-stage@h: drupal$/,$p' <<<"$out")" 'before any website changes'
+expect "stage: older code warns" "$out" '^export DEPLOY_OLDER_CODE=warn$'
+expect "changed config warns by default" "$out" '^export DEPLOY_CONFIG_CHANGES=warn$'
+expect "the status report warns by default" "$out" '^export DEPLOY_STATUS_REPORT=warn$'
+expect "stage: no development modules named" "$out" "^export DEPLOY_DEV_MODULES=''$"
+expect "default time limits" "$out" '^export DEPLOY_TIMEOUTS=fetch=10\\ composer=20\\ dump=30\\ drush_deploy=30\\ drush=10\\ theme=15\\ commands=15\\ build=20\\ restart=5$'
+expect "no rollback by default" "$out" '^export DEPLOY_ROLLBACK=0$'
+expect "the actor of a local run" "$out" '^export DEPLOY_ACTOR=.*\\\(from\\ a\\ machine\\\)$'
+out=$(run "$plain" production tag v1.2.3)
+expect "production: older code stops" "$out" '^export DEPLOY_OLDER_CODE=stop$'
+expect "production: development modules named" "$out" '^export DEPLOY_DEV_MODULES=devel\\ devel_generate'
+
+settings=$(project settings '
+known_hosts: ["h ssh-ed25519 AAAA"]
+config_changes: stop
+timeouts: { drush_deploy: 90 }
+environments:
+  stage:
+    older_code: stop
+    status_report: ignore
+    dev_modules: [devel, kint]
+    drupal:
+      - host: h
+        user: s
+        url: "https://s.example/"
+        checks:
+          - /user/login
+          - { path: /jsonapi, status: 200, contains: "jsonapi" }
+          - { path: /health, contains: "commit {commit} {short}" }')
+out=$(run "$settings" stage branch main)
+expect "config_changes: stop" "$out" '^export DEPLOY_CONFIG_CHANGES=stop$'
+expect "older_code set on stage" "$out" '^export DEPLOY_OLDER_CODE=stop$'
+expect "status_report: ignore" "$out" '^export DEPLOY_STATUS_REPORT=ignore$'
+expect "dev_modules listed" "$out" '^export DEPLOY_DEV_MODULES=devel\\ kint$'
+expect "a time limit changed, the others kept" "$out" 'drush_deploy=90\\ drush=10'
+expect "the url first" "$out" '^Would check https://s\.example/\.$'
+expect "a path below the url" "$out" '^Would check https://s\.example/user/login\.$'
+expect "a path with status and text" "$out" '^Would check https://s\.example/jsonapi for 200, containing "jsonapi"\.$'
+expect "{commit} and {short} in the text" "$out" '^Would check https://s\.example/health, containing "commit 0123456789abcdef0123456789abcdef01234567 0123456"\.$'
+
+for refused in \
+  'older_code: maybe|older_code of stage in deploy.yml must be stop or warn, not "maybe"' \
+  'config_changes: always|config_changes of stage in deploy.yml must be stop, warn or ignore' \
+  'status_report: true|status_report in deploy.yml must be stop, warn or ignore' \
+  'timeouts: { composer: 0 }|timeouts in deploy.yml must be a map of kinds of steps to minutes' \
+  'timeouts: { npm: 5 }|timeouts in deploy.yml knows no step "npm"' \
+  'dev_modules: [Devel]|dev_modules in deploy.yml: "Devel" is no module' \
+  'dev_modules: devel|dev_modules in deploy.yml must be a list of module names'; do
+  bad=$(project "bad-${refused%%:*}" "
+known_hosts: [\"h ssh-ed25519 AAAA\"]
+${refused%%|*}
+environments:
+  stage:
+    drupal: [ { host: h, user: s } ]")
+  out=$(run "$bad" stage branch main)
+  expect "refuses ${refused%%|*}" "$out" "${refused#*|}"
+  expect_not "${refused%%|*} deploys nothing" "$out" '^== '
+done
+for refused in \
+  'checks: [user/login]|checks of s@h in deploy.yml must be a list of paths' \
+  'checks: [{ path: /a, code: 200 }]|checks of s@h in deploy.yml must be a list of paths' \
+  'checks: [{ path: /a, status: 99 }]|checks of s@h in deploy.yml must be a list of paths' \
+  'checks: [/a b]|checks of s@h in deploy.yml must be a list of paths'; do
+  bad=$(project bad-checks "
+known_hosts: [\"h ssh-ed25519 AAAA\"]
+environments:
+  stage:
+    drupal:
+      - { host: h, user: s, url: \"https://s.example\", ${refused%%|*} }")
+  out=$(run "$bad" stage branch main)
+  expect "refuses ${refused%%|*}" "$out" "${refused#*|}"
+done
+bad=$(project checks-without-url '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    drupal: [ { host: h, user: s, checks: [/user/login] } ]')
+out=$(run "$bad" stage branch main)
+expect "checks need the url" "$out" 'checks of s@h in deploy.yml need the website.s url'
+
+no_lock=$(project no-lock '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    drupal: [ { host: h, user: s } ]')
+rm "$no_lock/composer.lock"
+out=$(run "$no_lock" stage branch main)
+expect "a commit without composer.lock is refused" "$out" 'composer.lock is not in the commit'
+expect_not "a commit without composer.lock deploys nothing" "$out" '^== '
+
+# composer validate, with stand-ins for its answers: 0 fits, 2 is a lock
+# that does not fit, 1 is Composer failing (it gives 1 for warnings only
+# with --strict, which the check does not pass).
+mkdir -p "$work/composer-bin"
+cat >"$work/composer-bin/composer" <<'EOF'
+#!/usr/bin/env bash
+echo "${COMPOSER_ANSWER_TEXT:-}"
+exit "$COMPOSER_ANSWER"
+EOF
+chmod +x "$work/composer-bin/composer"
+validate() {
+  (cd "$plain" && PATH="$work/composer-bin:$PATH" COMPOSER_ANSWER=$1 COMPOSER_ANSWER_TEXT=$2 GITHUB_ACTIONS= \
+    DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage GITHUB_REPOSITORY=example/site \
+    GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
+    bash "$package_dir/bin/deploy" 2>&1) || true
+}
+out=$(validate 0 "")
+expect "composer validate: a fitting lock" "$out" '^composer\.lock belongs to composer\.json\.$'
+out=$(validate 2 "- The lock file is not up to date with the latest changes in composer.json")
+expect "composer validate: a lock that does not fit is shown" "$out" '^- The lock file is not up to date'
+expect "composer validate: a lock that does not fit stops" "$out" '::error::composer validate finds errors'
+expect_not "composer validate: a lock that does not fit deploys nothing" "$out" '^== '
+out=$(validate 1 "Parse error on line 1")
+expect "composer validate: Composer failing stops" "$out" '::error::composer validate finds errors'
+
+# DEPLOY_ROLLBACK and DEPLOY_RESTORE_DUMP, as the action's inputs give them.
+rollback() {
+  (cd "$plain" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production GITHUB_REPOSITORY=example/site \
+    GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v1.2.2 \
+    DEPLOY_ROLLBACK=$1 DEPLOY_RESTORE_DUMP=$2 DEPLOY_SLACK_TOKEN=xoxb-test bash "$package_dir/bin/deploy" 2>&1) || true
+}
+out=$(rollback true false)
+expect "rollback: said" "$out" '^Rollback: older code may replace newer code on the websites\.$'
+expect "rollback: sent" "$out" '^export DEPLOY_ROLLBACK=1$'
+expect "rollback: no restore" "$out" '^export DEPLOY_RESTORE_DUMP=0$'
+expect "rollback: Slack says so" "$out" ':white_check_mark: \*SUCCESS:\* Rollback of example/site, v1\.2\.2 \(0123456\), to production'
+out=$(rollback true true)
+expect "restore-dump: sent" "$out" '^export DEPLOY_RESTORE_DUMP=1$'
+expect "restore-dump: said" "$out" 'each Drupal website gets back the dump from before the deploy it undoes'
+out=$(rollback false true)
+expect "restore-dump needs rollback" "$out" 'restore-dump needs rollback'
+out=$(rollback yes false)
+expect "rollback: a wrong value is refused" "$out" 'rollback must be true or false, not "yes"'
+
+# The warnings of the websites reach Slack: ssh is replaced by a script
+# that passes the checks with a warning and deploys with two more.
+cat >"$work/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+if grep -q '^export DEPLOY_PHASE=check$'; then
+  printf '::group::Checks before any change\n::warning::Configuration was changed on ~/web since the last deploy; drush deploy overwrites it: system.site.\r\n'
+else
+  printf '::group::Checks after the deploy\n::warning::3 errors were logged on ~/web during the deploy.\n::warning::Development modules are on in stage (~/web): devel.\n::warning::A fourth.\n'
+fi
+SSH
+warned=$(project warned '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    drupal: [ { host: h, user: d } ]')
+: >"$work/state-warnings"
+out=$( (cd "$warned" && PATH="$work/bin:$PATH" GITHUB_ACTIONS=true DEPLOY_STATE="$work/state-warnings" \
+  DEPLOY_ENVIRONMENT=stage GITHUB_REPOSITORY=example/site GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
+  GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "the checks run first" "$out" '^== d@h: drupal, checks$'
+expect "then the deploy" "$out" '^Deployed main \(0123456\) to stage\.$'
+out=$(notify production success "" "$work/state-warnings")
+expect "notify: how many warnings" "$out" 'Warnings \(4\):'
+expect "notify: the first warning, without the carriage return" "$out" '^• Configuration was changed on ~/web since the last deploy; drush deploy overwrites it: system\.site\.$'
+expect "notify: three warnings shown" "$out" '^• Development modules are on in stage \(~/web\): devel\.$'
+expect_not "notify: not the fourth" "$out" '^• A fourth\.$'
+expect "notify: the rest counted" "$out" '^… and 1 more in the run log\.$'
 
 echo "$passed passed, $failed failed."
 [ "$failed" = 0 ]
