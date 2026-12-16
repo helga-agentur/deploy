@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks bin/deploy without servers: config reading, the decoupled detection,
-# the tag rule and the values sent to the servers, all in dry-run mode.
+# the tag rule, the files of deploy/ and the settings of the environment, and
+# the values sent to the servers, all in dry-run mode.
 # Run: bash test/dry-run.sh
 
 set -euo pipefail
@@ -26,19 +27,31 @@ lock_file() {
   printf '{"content-hash": "278760b3bec1b64af55cd1a18f958556", "packages": [%s], "packages-dev": []}\n' "${1:-}"
 }
 
+# Writes the composer.lock of the folder $1 for its composer.json, with
+# Composer's content-hash: the md5 of the keys that Composer compares, the
+# top ones sorted, as PHP's json_encode writes them.
+lock_for() {
+  local hash
+  hash=$(jq -cj '{name, version, require, "require-dev", conflict, replace, provide, "minimum-stability",
+      "prefer-stable", repositories, extra} | with_entries(select(.value != null)) | to_entries | sort_by(.key) | from_entries' \
+    "$1/composer.json" | sed 's#/#\\/#g' | { md5sum 2>/dev/null || md5; } | cut -d' ' -f1)
+  printf '{"content-hash": "%s", "packages": [], "packages-dev": []}\n' "$hash" >"$1/composer.lock"
+}
+
 # A project folder with deploy.yml from the given text, a theme folder and
 # the files a decoupled project and links need.
 project() {
   local dir="$work/$1"
-  mkdir -p "$dir/web/themes/custom/x" "$dir/deploy"
-  echo '{"scripts": {"live": "x", "build": "x"}}' >"$dir/web/themes/custom/x/package.json"
+  mkdir -p "$dir/web/themes/custom/x" "$dir/deploy/apache-decoupled" "$dir/deploy/php" "$dir/files"
+  echo 'Linked into the home.' >"$dir/files/notes.txt"
+  echo '{"scripts": {"build": "x"}}' >"$dir/web/themes/custom/x/package.json"
   echo '{}' >"$dir/web/themes/custom/x/package-lock.json"
   local text=${2//ssh-ed25519 AAAA/ssh-ed25519 $key_a}
   printf '%s\n' "${text//ssh-ed25519 BBBB/ssh-ed25519 $key_b}" >"$dir/deploy.yml"
   echo '{"name": "example/site"}' >"$dir/composer.json"
   lock_file >"$dir/composer.lock"
-  echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/deploy/routing.htaccess"
-  echo 'max_input_vars = 4000' >"$dir/deploy/php.ini"
+  echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/deploy/apache-decoupled/routing.htaccess"
+  echo 'max_input_vars = 4000' >"$dir/deploy/php/php.ini"
   if grep -q '^decoupled: true' <<<"$2"; then
     mkdir -p "$dir/nextjs"
     echo '{"scripts": {"build": "next build"}}' >"$dir/nextjs/package.json"
@@ -83,19 +96,32 @@ theme: web/themes/custom/x
 commands: ["drush theme:dev off", "echo done"]
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  stage:
+  staging:
     maintenance: true
     drupal:
-      - { host: h, user: one-stage, path: web, url: "https://one.example" }
-      - { host: h, user: two-stage, path: web }
+      - { host: h, user: one-staging, path: web, url: "https://one.example" }
+      - { host: h, user: two-staging, path: web }
   production:
     drupal:
-      - { host: h, user: one-live }')
+      - { host: h, user: one-production }')
 
-out=$(run "$plain" stage branch main)
+out=$(run "$plain" staging branch main)
+plain_out=$out
 expect "plain: not decoupled" "$out" '^Decoupled: no\.$'
-expect "plain: both websites" "$out" '== one-stage@h: drupal'
-expect "plain: second website" "$out" '== two-stage@h: drupal'
+
+# Settings in settings/, from which Composer's scaffold writes settings.php:
+# the environment's file has to be in the commit.
+mkdir -p "$plain/settings/assets" && touch "$plain/settings/assets/settings.php" "$plain/settings/settings.production.php"
+out=$(run "$plain" staging branch main)
+expect "settings: the environment's file is required" "$out" 'settings/settings\.staging\.php is not in the commit, and Drupal picks the settings of staging from it'
+touch "$plain/settings/settings.staging.php"
+out=$(run "$plain" staging branch main)
+expect_not "settings: with the environment's file it passes" "$out" 'settings/settings\.staging\.php is not in the commit'
+expect "settings: with the environment's file the dry run ends" "$out" '^Decoupled: no\.$'
+rm -r "$plain/settings"
+out=$plain_out
+expect "plain: both websites" "$out" '== one-staging@h: drupal'
+expect "plain: second website" "$out" '== two-staging@h: drupal'
 expect "plain: maintenance set" "$out" '^export DEPLOY_MAINTENANCE=1$'
 expect "plain: one dump outside production" "$out" '^export DEPLOY_DUMPS_KEEP=1$'
 expect "plain: no dev packages" "$out" '^export DEPLOY_COMPOSER_DEV=0$'
@@ -105,7 +131,7 @@ expect "plain: token not exported" "$out" '^DEPLOY_GITHUB_TOKEN: set, not export
 expect_not "plain: token value" "$out" 'ghs_test'
 expect_not "plain: no exported token" "$out" 'export DEPLOY_GITHUB_TOKEN'
 expect "plain: url checked" "$out" 'Would check https://one.example\.'
-expect_not "plain: no Slack for stage" "$out" 'Would post to Slack'
+expect_not "plain: no Slack for staging" "$out" 'Would post to Slack'
 
 out=$(run "$plain" production tag v1.2.3)
 expect "production: maintenance by default" "$out" '^export DEPLOY_MAINTENANCE=1$'
@@ -121,8 +147,8 @@ expect "a refused deploy reports to Slack" "$out" 'Would post to Slack channel C
 expect "the reason goes to Slack" "$out" '^production takes a stable tag such as v1\.2\.3, not tag v1\.2\.3-rc\.1\.$'
 out=$(run "$plain" integration tag v1.2.3-rc.1)
 expect "integration missing in config" "$out" 'has no environment "integration"'
-out=$(run "$plain" stage-two branch main)
-expect "unknown environment" "$out" 'has no environment "stage-two"'
+out=$(run "$plain" staging-two branch main)
+expect "unknown environment" "$out" 'has no environment "staging-two"'
 
 decoupled=$(project decoupled '
 slack: { channel: C2 }
@@ -130,9 +156,9 @@ known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
   integration:
     drupal:
-      - { host: h, user: site-int, path: project, webroot: www, links: { cnf/php.ini: deploy/php.ini } }
+      - { host: h, user: site-integration, path: project, webroot: www, links: { etc/notes.txt: files/notes.txt } }
     app:
-      - { host: h, user: site-int-node, port: 40001, entry: app.js, restart: "sudo service nodejs-x restart" }')
+      - { host: h, user: site-integration-node, port: 40001, entry: app.js, restart: "sudo service nodejs-x restart" }')
 mkdir -p "$decoupled/nextjs"
 echo '{"scripts": {"build": "next build"}}' >"$decoupled/nextjs/package.json"
 echo '{}' >"$decoupled/nextjs/package-lock.json"
@@ -140,10 +166,10 @@ lock_file '{"name": "helga-agentur/turbo-next", "version": "1.0.0", "type": "lib
 
 out=$(run "$decoupled" integration tag v0.1.0-beta.2)
 expect "decoupled: found" "$out" '^Decoupled: yes, app in nextjs/\.$'
-expect "decoupled: Drupal first" "$out" '== site-int@h: drupal'
-expect "decoupled: app website" "$out" '== site-int-node@h: app'
+expect "decoupled: Drupal first" "$out" '== site-integration@h: drupal'
+expect "decoupled: app website" "$out" '== site-integration-node@h: app'
 expect "decoupled: port to Drupal" "$out" '^export DEPLOY_APP_PORT=40001$'
-expect "decoupled: links" "$out" "DEPLOY_LINKS=\\$'cnf/php.ini\\\\tdeploy/php.ini'"
+expect "decoupled: links" "$out" "DEPLOY_LINKS=\\$'etc/notes.txt\\\\tfiles/notes.txt'"
 expect "decoupled: restart" "$out" "^export DEPLOY_APP_RESTART=sudo\\\\ service\\\\ nodejs-x\\\\ restart$"
 expect "decoupled: app path default" "$out" '^export DEPLOY_PATH=app$'
 expect "decoupled: releases kept" "$out" '^export DEPLOY_RELEASES_KEEP=3$'
@@ -163,9 +189,9 @@ missing_app=$(project missing-app '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: s } ]')
-out=$(run "$missing_app" stage branch main)
+out=$(run "$missing_app" staging branch main)
 expect "decoupled without app website" "$out" 'lists no app website'
 
 bad=$(project bad-flag '
@@ -189,14 +215,14 @@ expect "a missing deploy.yml is named" "$out" 'deploy.yml is missing in'
 custom=$(project custom-env '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  live:
+  demo:
     tags: stable
     drupal: [ { host: h, user: s } ]
   preview:
     drupal: [ { host: h, user: "-oProxyCommand=x" } ]')
-out=$(run "$custom" live branch main)
-expect "a custom environment with the stable rule" "$out" 'live takes a stable tag'
-out=$(run "$custom" live tag v2.0.0)
+out=$(run "$custom" demo branch main)
+expect "a custom environment with the stable rule" "$out" 'demo takes a stable tag'
+out=$(run "$custom" demo tag v2.0.0)
 expect "a custom environment takes its tag" "$out" '== s@h: drupal'
 out=$(run "$custom" preview branch main)
 expect "a user that looks like an option is refused" "$out" 'has no valid host or user'
@@ -205,19 +231,19 @@ port=$(project bad-port '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: s } ]
     app: [ { host: h, user: n, port: "40001; rm", restart: x } ]')
-out=$(run "$port" stage branch main)
+out=$(run "$port" staging branch main)
 expect "a port that is no number is refused" "$out" 'needs a port from 1 to 65535'
 
 anchors=$(project anchors '
 known_hosts: ["h ssh-ed25519 AAAA"]
 x-site: &site { host: h, path: web }
 environments:
-  stage:
+  staging:
     drupal: [ { <<: *site, user: s } ]')
-out=$(run "$anchors" stage branch main)
+out=$(run "$anchors" staging branch main)
 expect "YAML anchors work" "$out" '== s@h: drupal'
 
 # bin/notify on its own, as the action's last step runs it.
@@ -232,19 +258,19 @@ expect "notify: cancel" "$out" ':warning: \*CANCELLED:\* Deploy of example/site,
 expect "notify: links" "$out" 'actions/runs/42\|Run log> · <https://github.com/example/site/releases/tag/v1\.2\.3\|Release notes>'
 out=$(notify production skipped failure)
 expect "notify: token step failed" "$out" 'The GitHub token could not be created'
-printf 'failed_at=%q\nreason=%q\n' 'one-live@h, step "Composer install"' 'Your requirements could not be resolved.' >"$work/state"
+printf 'failed_at=%q\nreason=%q\n' 'one-production@h, step "Composer install"' 'Your requirements could not be resolved.' >"$work/state"
 out=$(notify production failure "" "$work/state")
-expect "notify: failed step" "$out" '^At one-live@h, step "Composer install"\.$'
+expect "notify: failed step" "$out" '^At one-production@h, step "Composer install"\.$'
 expect "notify: error text" "$out" '^Your requirements could not be resolved\.$'
-out=$(notify stage failure)
-expect_not "notify: stage is not listed" "$out" 'Would post'
+out=$(notify staging failure)
+expect_not "notify: staging is not listed" "$out" 'Would post'
 
 # Every website is checked before the first one is deployed.
 late=$(project late-errors '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: one }, { host: "bad host", user: two } ]
     app: [ { host: h, user: n, port: 40001, restart: x } ]
   integration:
@@ -252,7 +278,7 @@ environments:
     app: [ { host: h, user: n, port: 40001 } ]
   production:
     drupal: "h"')
-out=$(run "$late" stage branch main)
+out=$(run "$late" staging branch main)
 expect "a bad second host stops before the first website" "$out" 'has no valid host or user'
 expect_not "a bad second host deploys nothing" "$out" '^== '
 out=$(run "$late" integration tag v1.0.0-rc.1)
@@ -266,22 +292,22 @@ ports=$(project app-ports '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]
     app: [ { host: h, user: a1, port: 40001, restart: x }, { host: h, user: a2, port: 40002, restart: x } ]')
-out=$(run "$ports" stage branch main)
+out=$(run "$ports" staging branch main)
 expect "each app website gets its own port" "$out" '^export DEPLOY_APP_PORT=40002$'
 
 slackbad=$(project slack-bad '
 known_hosts: ["h ssh-ed25519 AAAA"]
 slack: C1
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
-out=$(run "$slackbad" stage branch main)
+out=$(run "$slackbad" staging branch main)
 expect "a wrong slack section is named" "$out" 'slack in deploy.yml needs a channel ID'
 
-printf 'failed_at=%q\nreason=%q\n' 'one-live@h' 'drupal/core <10.3 & <!here>' >"$work/state"
+printf 'failed_at=%q\nreason=%q\n' 'one-production@h' 'drupal/core <10.3 & <!here>' >"$work/state"
 out=$(notify production failure "" "$work/state")
 expect "notify: markup escaped" "$out" '^drupal/core &lt;10\.3 &amp; &lt;!here&gt;$'
 out=$(notify production skipped cancelled)
@@ -305,7 +331,7 @@ environments:
   absolute-path:
     drupal: [ { host: h, user: d, path: /home/d/web } ]
   missing-link:
-    drupal: [ { host: h, user: d, links: { cnf/php.ini: deploy/missing.ini } } ]
+    drupal: [ { host: h, user: d, links: { etc/notes.txt: files/missing.txt } } ]
   unknown-host:
     drupal: [ { host: other.example.com, user: d } ]
   bad-url:
@@ -319,7 +345,7 @@ expect "an empty value in the environment overrides the top" "$out" "^export DEP
 out=$(run "$types" absolute-path branch main)
 expect "an absolute path is refused" "$out" 'path of d@h in deploy.yml must be a path in the home'
 out=$(run "$types" missing-link branch main)
-expect "a link to a missing file is refused" "$out" 'deploy/missing.ini is not in the commit'
+expect "a link to a missing file is refused" "$out" 'files/missing.txt is not in the commit'
 out=$(run "$types" unknown-host branch main)
 expect "a host without a key is refused in a dry run too" "$out" 'known_hosts in deploy.yml has no valid key of other.example.com'
 out=$(run "$types" bad-url branch main)
@@ -329,9 +355,9 @@ nofolder=$(project no-theme '
 known_hosts: ["h ssh-ed25519 AAAA"]
 theme: web/themes/custom/missing
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
-out=$(run "$nofolder" stage branch main)
+out=$(run "$nofolder" staging branch main)
 expect "a missing theme folder is refused" "$out" 'the folder web/themes/custom/missing is not in the commit'
 
 block=$(project known-hosts-block '
@@ -339,24 +365,24 @@ known_hosts: |
   h ssh-ed25519 AAAA
   h2 ssh-ed25519 BBBB
 environments:
-  stage:
+  staging:
     drupal: [ { host: h2, user: d } ]
   listed:
     drupal: [ { host: h, user: d } ]')
-out=$(run "$block" stage branch main)
+out=$(run "$block" staging branch main)
 expect "known_hosts as a block of lines" "$out" '== d@h2: drupal'
 
 nonmap=$(project environments-list '
 known_hosts: ["h ssh-ed25519 AAAA"]
-environments: [stage]')
-out=$(run "$nonmap" stage branch main)
+environments: [staging]')
+out=$(run "$nonmap" staging branch main)
 expect "environments that are no map are named" "$out" 'environments in deploy.yml must map each environment'
 
 app=$(project app-checks '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]
     app: [ { host: h, user: n, port: 40001, restart: x, entry: /home/n/app.js } ]
   zero:
@@ -365,15 +391,15 @@ environments:
   list-restart:
     drupal: [ { host: h, user: d } ]
     app: [ { host: h, user: n, port: 40001, restart: [a, b] } ]')
-out=$(run "$app" stage branch main)
+out=$(run "$app" staging branch main)
 expect "an absolute entry is refused" "$out" 'entry of n@h in deploy.yml must be a path in the home'
 out=$(run "$app" zero branch main)
 expect "port 0 is refused" "$out" 'needs a port from 1 to 65535'
 out=$(run "$app" list-restart branch main)
 expect "a restart that is a list is refused" "$out" 'for path, webroot, url, restart and entry'
-rm "$app/deploy/routing.htaccess"
+rm "$app/deploy/apache-decoupled/routing.htaccess"
 out=$(run "$app" zero branch main)
-expect "a decoupled project without routing file is refused" "$out" 'deploy/routing.htaccess with its proxy to 127.0.0.1:3000 is missing'
+expect "a decoupled project without routing file is refused" "$out" 'deploy/apache-decoupled/routing.htaccess with its proxy to 127.0.0.1:3000 is missing'
 rm -r "$app/nextjs"
 out=$(run "$app" zero branch main)
 expect "decoupled: true without the app folder is refused" "$out" 'nextjs/package.json is missing'
@@ -382,18 +408,18 @@ expect "decoupled: true without the app folder is refused" "$out" 'nextjs/packag
 local_run=$(project local-run '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
 git -C "$local_run" init -q
 echo '<?php' >"$local_run/web/index.php"
 git -C "$local_run" add web/index.php composer.json composer.lock
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m one
 git -C "$local_run" remote add origin https://x-access-token:ghp_secret@github.com/acme/site.git
-out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage bash "$package_dir/bin/deploy" 2>&1) || true)
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=staging bash "$package_dir/bin/deploy" 2>&1) || true)
 expect "a local run reads owner/name from origin" "$out" '^export DEPLOY_REPOSITORY=acme/site$'
 expect_not "a token in origin never shows" "$out" 'ghp_secret'
 git -C "$local_run" remote set-url origin https://github.com/acme/site.git/
-out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage bash "$package_dir/bin/deploy" 2>&1) || true)
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=staging bash "$package_dir/bin/deploy" 2>&1) || true)
 expect "an origin ending in .git/ gives owner/name" "$out" '^export DEPLOY_REPOSITORY=acme/site$'
 
 # What the server printed last reaches Slack when no step named an error:
@@ -408,7 +434,7 @@ SSH
 chmod +x "$work/bin/ssh"
 : >"$work/state-ssh"
 out=$( (cd "$local_run" && PATH="$work/bin:$PATH" GITHUB_ACTIONS=true DEPLOY_STATE="$work/state-ssh" \
-  DEPLOY_ENVIRONMENT=stage GITHUB_REPOSITORY=example/site GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
+  DEPLOY_ENVIRONMENT=staging GITHUB_REPOSITORY=example/site GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
   GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main bash "$package_dir/bin/deploy" 2>&1) || true)
 state=$(cat "$work/state-ssh")
 expect "a failed step is recorded" "$state" '^failed_at=.*Composer\\ install'
@@ -422,9 +448,9 @@ commands:
     cd web/themes/custom/x
     npm run build
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
-out=$(run "$multi" stage branch main)
+out=$(run "$multi" staging branch main)
 expect "a list item of several lines is refused" "$out" 'a list of one-line commands'
 
 block_commands=$(project block-commands '
@@ -433,27 +459,27 @@ commands: |
   drush cr
   echo done
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
-out=$(run "$block_commands" stage branch main)
+out=$(run "$block_commands" staging branch main)
 expect "commands as a block of lines" "$out" "DEPLOY_COMMANDS=\\\$'drush cr\\\\necho done'"
 
 # A merge key after other keys would be read two ways: refused.
 merge=$(project merge-key-first '
 known_hosts: ["h ssh-ed25519 AAAA"]
-x-site: &site { host: h, user: one-stage }
+x-site: &site { host: h, user: one-staging }
 environments:
-  stage:
-    drupal: [ { <<: *site, user: two-stage } ]')
-out=$(run "$merge" stage branch main)
-expect "a merge key first is read, its own keys win" "$out" '== two-stage@h: drupal'
+  staging:
+    drupal: [ { <<: *site, user: two-staging } ]')
+out=$(run "$merge" staging branch main)
+expect "a merge key first is read, its own keys win" "$out" '== two-staging@h: drupal'
 merge=$(project merge-key-late '
 known_hosts: ["h ssh-ed25519 AAAA"]
-x-site: &site { host: h, user: one-stage }
+x-site: &site { host: h, user: one-staging }
 environments:
-  stage:
-    drupal: [ { user: two-stage, <<: *site } ]')
-out=$(run "$merge" stage branch main)
+  staging:
+    drupal: [ { user: two-staging, <<: *site } ]')
+out=$(run "$merge" staging branch main)
 expect "a merge key after other keys is refused" "$out" 'put each merge key \(<<:\) first in its map'
 
 # The app websites get no package token.
@@ -461,13 +487,13 @@ two_kinds=$(project two-kinds '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]
     app: [ { host: h, user: n, port: 40001, restart: x } ]
   webroot-link:
     drupal: [ { host: h, user: d, links: { www: web } } ]
     app: [ { host: h, user: n, port: 40001, restart: x } ]')
-out=$(run "$two_kinds" stage branch main)
+out=$(run "$two_kinds" staging branch main)
 expect "Drupal websites get the package token" "$out" '^DEPLOY_COMPOSER_TOKEN: set, not exported$'
 app_part=$(sed -n '/: app$/,$p' <<<"$out")
 expect "the app website is in the output" "$app_part" '== n@h: app'
@@ -509,15 +535,83 @@ cat >"$local_run/deploy.yml" <<YML
 known_hosts: ["h ssh-ed25519 $key_a"]
 environments:
   production:
-    drupal: [ { host: h, user: d, links: { cnf/php.ini: deploy/php.ini } } ]
+    drupal: [ { host: h, user: d, links: { etc/notes.txt: files/notes.txt } } ]
 YML
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
-expect "a file only on disk is not in the commit" "$out" 'deploy/php.ini is not in the commit'
-git -C "$local_run" add deploy/php.ini
+expect "a file only on disk is not in the commit" "$out" 'files/notes.txt is not in the commit'
+git -C "$local_run" add files/notes.txt
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m php.ini
 git -C "$local_run" tag v1.2.4
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
 expect "a file in the commit passes" "$out" '^export DEPLOY_LINKS='
+# In a checkout, deploy/ counts as the commit has it: a file only on disk is
+# left out, a committed one that nothing reads is refused.
+mkdir -p "$local_run/deploy/cron"
+echo '* * * * * drush cron' >"$local_run/deploy/crontab"
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect_not "deploy files: a file only on disk does not count" "$out" 'Nothing reads'
+git -C "$local_run" add deploy/crontab
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m crontab
+git -C "$local_run" tag v1.2.5
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "deploy files: a committed file that nothing reads is refused" "$out" '^::error::Nothing reads deploy/crontab: the files of deploy/ are apache/prepend\.htaccess, apache/append\.htaccess, apache/append\.robots\.txt, apache-decoupled/routing\.htaccess, cron/crontab, modsecurity/waf\.conf and php/php\.ini, each in the folder of its program'
+git -C "$local_run" mv deploy/crontab deploy/cron/crontab
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m cron
+git -C "$local_run" tag v1.2.6
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "deploy files: in the folder of its program, it is read" "$out" '^Cron jobs from deploy/cron/crontab: 1\.$'
+git -C "$local_run" mv deploy/cron/crontab files/crontab
+ln -s ../../files/crontab "$local_run/deploy/cron/crontab"
+git -C "$local_run" add deploy/cron/crontab
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m link
+git -C "$local_run" tag v1.2.7
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "deploy files: a link in the commit is refused" "$out" '^::error::deploy/cron/crontab is a link in the commit, and the servers would read its target.s name'
+
+# The files of deploy/apache/ are Composer's scaffold's, which reads them
+# only where composer.json maps them where their names say.
+scaffold=$(project scaffold '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  staging:
+    drupal: [ { host: h, user: d } ]')
+mkdir -p "$scaffold/deploy/apache"
+echo 'Options -Indexes' >"$scaffold/deploy/apache/prepend.htaccess"
+echo 'Header set X-Test 1' >"$scaffold/deploy/apache/append.htaccess"
+echo 'Disallow: /search' >"$scaffold/deploy/apache/append.robots.txt"
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: an unmapped file is refused" "$out" "^::error::Composer's scaffold reads deploy/apache/append\.htaccess only where composer\.json maps it, and it does not: add \"append\": \"deploy/apache/append\.htaccess\" to \"\[web-root\]/\.htaccess\" in extra\.drupal-scaffold\.file-mapping\.$"
+scaffold_map() {
+  printf '{"name": "example/site", "extra": {"drupal-scaffold": {"file-mapping": %s}}}\n' "$1" >"$scaffold/composer.json"
+  lock_for "$scaffold"
+}
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/prepend.htaccess", "append": "deploy/apache/append.htaccess"}, "[web-root]/robots.txt": {"append": "./deploy/apache/append.robots.txt"}}'
+out=$(run "$scaffold" staging branch main)
+expect_not "scaffold: mapped files pass" "$out" '::error::'
+expect "scaffold: the dry run ends" "$out" '^Would check d@h'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/append.htaccess", "append": "deploy/apache/prepend.htaccess"}, "[web-root]/robots.txt": {"append": "deploy/apache/append.robots.txt"}}'
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a file mapped against its name is refused" "$out" 'add "append": "deploy/apache/append\.htaccess" to "\[web-root\]/\.htaccess"'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/prepend.htaccess", "append": "deploy/apache/append.htaccess"}, "[web-root]/robots.txt": "deploy/apache/append.robots.txt"}'
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: robots.txt replaced, not appended, is refused" "$out" 'add "append": "deploy/apache/append\.robots\.txt" to "\[web-root\]/robots\.txt"'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/prepend.htaccess", "append": "deploy/apache/append.htaccess"}, "[web-root]/robots.txt": {"append": "deploy/apache/append.robots.txt"}}'
+rm "$scaffold/deploy/apache/append.robots.txt"
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a mapped file that the commit lacks is refused" "$out" '^::error::composer\.json maps deploy/apache/append\.robots\.txt in extra\.drupal-scaffold\.file-mapping, and the commit lacks it'
+ln -s ../php/php.ini "$scaffold/deploy/apache/append.robots.txt"
+out=$(run "$scaffold" staging branch main)
+expect "deploy files: a link is refused" "$out" '^::error::deploy/apache/append\.robots\.txt is a link in the commit'
+rm "$scaffold/deploy/apache/append.robots.txt"
+mkdir -p "$scaffold/deploy/apache-decoupled/routing.htaccess cron"
+echo '* * * * * drush cron' >"$scaffold/deploy/apache-decoupled/routing.htaccess cron/crontab"
+out=$(run "$scaffold" staging branch main)
+expect "deploy files: a name is matched whole" "$out" '^::error::Nothing reads deploy/apache-decoupled/routing\.htaccess cron/crontab:'
+rm -rf "$scaffold/deploy"
+echo 'not a folder' >"$scaffold/deploy"
+scaffold_map '{}'
+out=$(run "$scaffold" staging branch main)
+expect "deploy files: deploy as a file is refused" "$out" '^::error::deploy is no folder in the commit'
 
 # A "." in a path is refused: git on the server cannot read "./nextjs".
 dot=$(project dot-path '
@@ -525,14 +619,14 @@ known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
 app_dir: ./nextjs
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]
     app: [ { host: h, user: n, port: 40001, restart: x } ]
   webroot-dot:
     app_dir: nextjs
     drupal: [ { host: h, user: d, webroot: . } ]
     app: [ { host: h, user: n, port: 40001, restart: x } ]')
-out=$(run "$dot" stage branch main)
+out=$(run "$dot" staging branch main)
 expect "app_dir ./nextjs is refused" "$out" 'app_dir in deploy.yml must be a plain relative path'
 out=$(run "$dot" webroot-dot branch main)
 expect "webroot . is refused" "$out" 'webroot of d@h in deploy.yml must be a path in the home'
@@ -573,21 +667,32 @@ environments:
     drupal: [ { host: h, user: d, paht: project } ]
   links:
     maintainance: ~
-    drupal: [ { host: h, user: d, links: { cnf: deploy, cnf/php.ini: deploy/php.ini } } ]')
+    drupal: [ { host: h, user: d, links: { etc: files, etc/notes.txt: files/notes.txt } } ]')
 out=$(run "$strict" typo branch main)
 expect "unknown keys are refused" "$out" 'keys it does not know \(misspelled\?\): maintainance, environments.typo.drupal: paht, environments.links: maintainance'
 sed -i.bak -e '/^maintainance: true$/d' -e '/^    maintainance: ~$/d' -e 's/ paht: project//' "$strict/deploy.yml"
 out=$(run "$strict" typo branch main)
 expect "x- keys at the top are free" "$out" '== d@h: drupal'
 out=$(run "$strict" links branch main)
-expect "links in each other are refused" "$out" 'cnf/php.ini and cnf lie in each other'
-sed -i.bak 's/^theme: .*$/theme: deploy/' "$strict/deploy.yml"
+expect "links in each other are refused" "$out" 'etc/notes.txt and etc lie in each other'
+sed -i.bak 's#links: { etc: files, etc/notes.txt: files/notes.txt }#links: { cnf/php.ini: files/notes.txt }#' "$strict/deploy.yml"
+out=$(run "$strict" links branch main)
+expect "a link over a file the deploy writes into cnf is refused" "$out" 'the deploy writes ~/cnf/php.ini and ~/cnf/waf.conf from deploy/php/php.ini and deploy/modsecurity/waf.conf: remove the link cnf/php.ini'
+sed -i.bak 's#links: { cnf/php.ini: files/notes.txt }#links: { cnf: files }#' "$strict/deploy.yml"
+out=$(run "$strict" links branch main)
+expect "a link of cnf is refused" "$out" 'remove the link cnf\.'
+sed -i.bak 's#links: { cnf: files }#links: { cnf/waf.conf: files/notes.txt }#' "$strict/deploy.yml"
+out=$(run "$strict" links branch main)
+expect "a link of cnf/waf.conf is refused" "$out" 'remove the link cnf/waf\.conf\.'
+sed -i.bak 's#links: { cnf/waf.conf: files/notes.txt }#links: { etc: files, etc/notes.txt: files/notes.txt }#' "$strict/deploy.yml"
+mkdir -p "$strict/theme"
+sed -i.bak 's/^theme: .*$/theme: theme/' "$strict/deploy.yml"
 out=$(run "$strict" typo branch main)
-expect "a theme without package-lock.json is refused" "$out" 'deploy/package-lock.json is not in the commit'
-echo '{}' >"$strict/deploy/package-lock.json"
-echo '{"scripts": {"build": "x"}}' >"$strict/deploy/package.json"
+expect "a theme without package-lock.json is refused" "$out" 'theme/package-lock.json is not in the commit'
+echo '{}' >"$strict/theme/package-lock.json"
+echo '{"scripts": {"dev": "x"}}' >"$strict/theme/package.json"
 out=$(run "$strict" typo branch main)
-expect "a theme without its script is refused" "$out" 'deploy/package.json has no script "live"'
+expect "a theme without its script is refused" "$out" 'theme/package.json has no script "build"'
 nested=$(project nested '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
@@ -615,9 +720,9 @@ known_hosts:
   - h ssh-ed25519 ${key_a:0:30}
     ${key_a:30}
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]")
-out=$(run "$folded" stage branch main)
+out=$(run "$folded" staging branch main)
 expect "a host key that YAML folded over two lines is refused" "$out" 'known_hosts in deploy.yml has no valid key of h '
 
 slash=$(project slash-env '
@@ -658,25 +763,26 @@ expect "a merge list of anchors is read" "$out" 'DEPLOY_PATH=project'
 cron=$(project cron '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d, path: project } ]')
+mkdir -p "$cron/deploy/cron"
 printf '%s\n' '# Comments and empty lines stay out.' '' \
   '*/5  *	* * *  drush cron' '@hourly drush php:eval '\''echo "it\x27s 100\%";'\''' \
-  '0,30 2-4/2 1-31 JAN mon bin/nightly --flag' >"$cron/deploy/crontab"
-out=$(run "$cron" stage branch main)
-expect "cron: jobs counted" "$out" '^Cron jobs from deploy/crontab: 3\.$'
+  '0,30 2-4/2 1-31 JAN mon bin/nightly --flag' >"$cron/deploy/cron/crontab"
+out=$(run "$cron" staging branch main)
+expect "cron: jobs counted" "$out" '^Cron jobs from deploy/cron/crontab: 3\.$'
 expect "cron: fields joined by one space, a tab before the command" "$out" \
   "^export DEPLOY_CRON=\\$'\\*/5 \\* \\* \\* \\*\\\\tdrush cron\\\\n@hourly\\\\tdrush php:eval"
 expect "cron: @hourly and the quotes of a command" "$out" "\\\\n@hourly\\\\tdrush php:eval \\\\'echo \"it"
 expect "cron: lists, ranges, steps and names" "$out" '0,30 2-4/2 1-31 JAN mon\\tbin/nightly --flag'
 expect_not "cron: no comment sent" "$out" 'Comments and empty lines'
-: >"$cron/deploy/crontab"
-out=$(run "$cron" stage branch main)
-expect "cron: an empty deploy/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
+: >"$cron/deploy/cron/crontab"
+out=$(run "$cron" staging branch main)
+expect "cron: an empty deploy/cron/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
 expect_not "cron: no count without jobs" "$out" 'Cron jobs from'
-rm "$cron/deploy/crontab"
-out=$(run "$cron" stage branch main)
-expect "cron: no deploy/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
+rm "$cron/deploy/cron/crontab"
+out=$(run "$cron" staging branch main)
+expect "cron: no deploy/cron/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
 for refused in \
   "MAILTO=someone|line 1: a variable applies to the lines after it" \
   "* * * * drush cron|line 1: \"drush\" is no day of the week" \
@@ -695,91 +801,20 @@ for refused in \
   "* * * * mon-fri x|line 1: \"mon-fri\" is no day of the week" \
   "* * * mon * x|line 1: \"mon\" is no month" \
   "60x * * * * drush cron|line 1: \"60x\" is no minute"; do
-  printf '%s\n' "${refused%%|*}" >"$cron/deploy/crontab"
-  out=$(run "$cron" stage branch main)
-  expect "cron: refuses ${refused%%|*}" "$out" "deploy/crontab, ${refused#*|}"
+  printf '%s\n' "${refused%%|*}" >"$cron/deploy/cron/crontab"
+  out=$(run "$cron" staging branch main)
+  expect "cron: refuses ${refused%%|*}" "$out" "deploy/cron/crontab, ${refused#*|}"
 done
-printf '* * * * * echo %0600d\n' 0 >"$cron/deploy/crontab"
-out=$(run "$cron" stage branch main)
+printf '* * * * * echo %0600d\n' 0 >"$cron/deploy/cron/crontab"
+out=$(run "$cron" staging branch main)
 expect "cron: refuses a long command" "$out" 'line 1: the command is longer than 500 characters'
 # 150 quotes in 300 characters: 750 once quoted.
-printf "* * * * * echo %0150d%s\n" 0 "$(printf "'%.0s" $(seq 150))" >"$cron/deploy/crontab"
-out=$(run "$cron" stage branch main)
+printf "* * * * * echo %0150d%s\n" 0 "$(printf "'%.0s" $(seq 150))" >"$cron/deploy/cron/crontab"
+out=$(run "$cron" staging branch main)
 expect "cron: counts a quote four times" "$out" "line 1: the command is longer than 500 characters \\(a ' counts four\\)"
-printf '%s\n' '* * * * * echo 100\%' >"$cron/deploy/crontab"
-out=$(run "$cron" stage branch main)
-expect "cron: an escaped % passes" "$out" '^Cron jobs from deploy/crontab: 1\.$'
-
-# The files for the servers in conf/, where the deploy read them up to
-# v0.5.0: refused, unless a rollback goes back to a commit from before the
-# move, which reads them there; other files in conf/ are the project's
-# own.
-old=$(project old '
-known_hosts: ["h ssh-ed25519 AAAA"]
-environments:
-  stage:
-    drupal: [ { host: h, user: d, path: project } ]')
-rm -r "$old/deploy"
-mkdir -p "$old/conf"
-echo 'memory_limit = 1G' >"$old/conf/php.ini"
-out=$(run "$old" stage branch main)
-expect "conf/: other files pass" "$out" '^== d@h: drupal'
-expect "conf/: other files pass, deploy/ is sent" "$out" '^export DEPLOY_FILES=deploy$'
-for moved in crontab routing.htaccess; do
-  echo '* * * * * drush cron' >"$old/conf/$moved"
-  out=$(run "$old" stage branch main)
-  expect "conf/$moved is refused" "$out" \
-    "conf/$moved: the deploy reads the files for the servers in deploy/ since v0\.6\.0\. Move each file of conf/ there \(mkdir -p deploy, then git mv conf/<file> deploy/<file>\)"
-  expect "conf/$moved is refused, the commands named" "$out" 'change the paths that name them: commands and links in deploy\.yml'
-  rm "$old/conf/$moved"
-done
-echo '*/5 * * * * drush cron' >"$old/conf/crontab"
-out=$(DEPLOY_ROLLBACK=true run "$old" stage branch main)
-expect "a rollback to a commit with conf/: its jobs are read there" "$out" '^Cron jobs from conf/crontab: 1\.$'
-expect "a rollback to a commit with conf/: said" "$out" '^The commit is from before deploy/: its files for the servers are read in conf/\.$'
-expect "a rollback to a commit with conf/: sent" "$out" '^export DEPLOY_FILES=conf$'
-mkdir -p "$old/deploy"
-echo '0 3 * * * drush cron' >"$old/deploy/crontab"
-out=$(DEPLOY_ROLLBACK=true run "$old" stage branch main)
-expect "a rollback to a commit with files in both folders: conf/ as v0.5.0 read it" "$out" '^Cron jobs from conf/crontab: 1\.$'
-rm "$old/conf/crontab"
-mkdir -p "$old/deploy/conf"
-for moved in crontab php.ini; do
-  mv "$old/deploy/crontab" "$old/deploy/conf/$moved"
-  out=$(run "$old" stage branch main)
-  expect "deploy/conf/$moved is refused" "$out" \
-    'deploy/conf/: git mv conf deploy put the folder inside deploy/, where the deploy does not look\. Move its files up \(git mv deploy/conf/<file> deploy/<file>\)\.'
-  mv "$old/deploy/conf/$moved" "$old/deploy/crontab"
-done
-
-# A command that names conf/ when the commit has none would fail on the
-# servers after drush deploy.
-commands=$(project commands '
-known_hosts: ["h ssh-ed25519 AAAA"]
-commands:
-  - (cat conf/php.ini && echo x) > ~/cnf/php.ini.new
-environments:
-  stage:
-    drupal: [ { host: h, user: d, path: project } ]')
-out=$(run "$commands" stage branch main)
-expect "a command that names conf/ without conf/: refused" "$out" \
-  'commands in deploy\.yml: "\(cat conf/php\.ini && echo x\) > ~/cnf/php\.ini\.new" names conf, which is not in the commit'
-for named in './conf/php.ini' '"$PWD/conf/php.ini"' '$(pwd)/conf/php.ini'; do
-  sed -i.bak "s#^  - .*#  - cat $named#" "$commands/deploy.yml"
-  out=$(run "$commands" stage branch main)
-  expect "a command that names $named without conf/: refused" "$out" 'names conf, which is not in the commit'
-done
-sed -i.bak 's#^  - .*#  - cd conf \&\& ls#' "$commands/deploy.yml"
-out=$(run "$commands" stage branch main)
-expect "a command that goes into conf without conf/: refused" "$out" '"cd conf && ls" names conf, which is not in the commit'
-sed -i.bak 's#^  - .*#  - conf=~/cnf; cat deploy/php.ini ~/conf/a /etc/x/conf/b myconf/c ../conf/d conf.d/e > $conf/php.ini#' "$commands/deploy.yml"
-out=$(run "$commands" stage branch main)
-expect "commands: deploy/, a variable conf, conf/ inside a path or above pass" "$out" '^== d@h: drupal'
-sed -i.bak 's#^  - .*#  - (cat conf/php.ini \&\& echo x) > ~/cnf/php.ini.new#' "$commands/deploy.yml"
-mkdir -p "$commands/conf"
-echo 'x = 1' >"$commands/conf/php.ini"
-out=$(run "$commands" stage branch main)
-expect "commands: conf/ passes where the commit has it" "$out" '^== d@h: drupal'
+printf '%s\n' '* * * * * echo 100\%' >"$cron/deploy/cron/crontab"
+out=$(run "$cron" staging branch main)
+expect "cron: an escaped % passes" "$out" '^Cron jobs from deploy/cron/crontab: 1\.$'
 
 # Ruby (YAML 1.1) would read 010 as 8, yq (YAML 1.2) as 10.
 if ! command -v yq >/dev/null 2>&1; then
@@ -787,23 +822,23 @@ if ! command -v yq >/dev/null 2>&1; then
 known_hosts: ["h ssh-ed25519 AAAA"]
 dumps_keep: 010
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
-  out=$(run "$octal" stage branch main)
+  out=$(run "$octal" staging branch main)
   expect "Ruby: a number that YAML 1.2 reads otherwise is refused" "$out" 'write numbers as plain decimals'
   sed -i.bak 's/^dumps_keep: 010$/dumps_keep: !!int 010/' "$octal/deploy.yml"
-  out=$(run "$octal" stage branch main)
+  out=$(run "$octal" staging branch main)
   expect "Ruby: a tagged number is refused" "$out" 'use no tags such as !!int'
 fi
 
 # The checks before and after a deploy, the time limits and the rollback.
-out=$(run "$plain" stage branch main)
-expect "every website is checked before the first deploys" "$out" '^Would check two-stage@h \(drupal\) before any website changes\.$'
-expect_not "the checks come first" "$(sed -n '/^== one-stage@h: drupal$/,$p' <<<"$out")" 'before any website changes'
-expect "stage: older code warns" "$out" '^export DEPLOY_OLDER_CODE=warn$'
+out=$(run "$plain" staging branch main)
+expect "every website is checked before the first deploys" "$out" '^Would check two-staging@h \(drupal\) before any website changes\.$'
+expect_not "the checks come first" "$(sed -n '/^== one-staging@h: drupal$/,$p' <<<"$out")" 'before any website changes'
+expect "staging: older code warns" "$out" '^export DEPLOY_OLDER_CODE=warn$'
 expect "changed config warns by default" "$out" '^export DEPLOY_CONFIG_CHANGES=warn$'
 expect "the status report warns by default" "$out" '^export DEPLOY_STATUS_REPORT=warn$'
-expect "stage: no development modules named" "$out" "^export DEPLOY_DEV_MODULES=''$"
+expect "staging: no development modules named" "$out" "^export DEPLOY_DEV_MODULES=''$"
 expect "default time limits" "$out" '^export DEPLOY_TIMEOUTS=fetch=10\\ composer=20\\ dump=30\\ drush_deploy=30\\ drush=10\\ theme=15\\ commands=15\\ build=20\\ restart=5$'
 expect "no rollback by default" "$out" '^export DEPLOY_ROLLBACK=0$'
 expect "the actor of a local run" "$out" '^export DEPLOY_ACTOR=.*\\\(from\\ a\\ machine\\\)$'
@@ -816,7 +851,7 @@ known_hosts: ["h ssh-ed25519 AAAA"]
 config_changes: stop
 timeouts: { drush_deploy: 90 }
 environments:
-  stage:
+  staging:
     older_code: stop
     status_report: ignore
     dev_modules: [devel, kint]
@@ -828,9 +863,9 @@ environments:
           - /user/login
           - { path: /jsonapi, status: 200, contains: "jsonapi" }
           - { path: /health, contains: "commit {commit} {short}" }')
-out=$(run "$settings" stage branch main)
+out=$(run "$settings" staging branch main)
 expect "config_changes: stop" "$out" '^export DEPLOY_CONFIG_CHANGES=stop$'
-expect "older_code set on stage" "$out" '^export DEPLOY_OLDER_CODE=stop$'
+expect "older_code set on staging" "$out" '^export DEPLOY_OLDER_CODE=stop$'
 expect "status_report: ignore" "$out" '^export DEPLOY_STATUS_REPORT=ignore$'
 expect "dev_modules listed" "$out" '^export DEPLOY_DEV_MODULES=devel\\ kint$'
 expect "a time limit changed, the others kept" "$out" 'drush_deploy=90\\ drush=10'
@@ -840,8 +875,8 @@ expect "a path with status and text" "$out" '^Would check https://s\.example/jso
 expect "{commit} and {short} in the text" "$out" '^Would check https://s\.example/health, containing "commit 0123456789abcdef0123456789abcdef01234567 0123456"\.$'
 
 for refused in \
-  'older_code: maybe|older_code of stage in deploy.yml must be stop or warn, not "maybe"' \
-  'config_changes: always|config_changes of stage in deploy.yml must be stop, warn or ignore' \
+  'older_code: maybe|older_code of staging in deploy.yml must be stop or warn, not "maybe"' \
+  'config_changes: always|config_changes of staging in deploy.yml must be stop, warn or ignore' \
   'status_report: true|status_report in deploy.yml must be stop, warn or ignore' \
   'timeouts: { composer: 0 }|timeouts in deploy.yml must be a map of kinds of steps to minutes' \
   'timeouts: { npm: 5 }|timeouts in deploy.yml knows no step "npm"' \
@@ -851,9 +886,9 @@ for refused in \
 known_hosts: [\"h ssh-ed25519 AAAA\"]
 ${refused%%|*}
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: s } ]")
-  out=$(run "$bad" stage branch main)
+  out=$(run "$bad" staging branch main)
   expect "refuses ${refused%%|*}" "$out" "${refused#*|}"
   expect_not "${refused%%|*} deploys nothing" "$out" '^== '
 done
@@ -865,27 +900,27 @@ for refused in \
   bad=$(project bad-checks "
 known_hosts: [\"h ssh-ed25519 AAAA\"]
 environments:
-  stage:
+  staging:
     drupal:
       - { host: h, user: s, url: \"https://s.example\", ${refused%%|*} }")
-  out=$(run "$bad" stage branch main)
+  out=$(run "$bad" staging branch main)
   expect "refuses ${refused%%|*}" "$out" "${refused#*|}"
 done
 bad=$(project checks-without-url '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: s, checks: [/user/login] } ]')
-out=$(run "$bad" stage branch main)
+out=$(run "$bad" staging branch main)
 expect "checks need the url" "$out" 'checks of s@h in deploy.yml need the website.s url'
 
 no_lock=$(project no-lock '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: s } ]')
 rm "$no_lock/composer.lock"
-out=$(run "$no_lock" stage branch main)
+out=$(run "$no_lock" staging branch main)
 expect "a commit without composer.lock is refused" "$out" 'composer.lock is not in the commit'
 expect_not "a commit without composer.lock deploys nothing" "$out" '^== '
 
@@ -901,7 +936,7 @@ EOF
 chmod +x "$work/composer-bin/composer"
 validate() {
   (cd "$plain" && PATH="$work/composer-bin:$PATH" COMPOSER_ANSWER=$1 COMPOSER_ANSWER_TEXT=$2 GITHUB_ACTIONS= \
-    DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=stage GITHUB_REPOSITORY=example/site \
+    DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=staging GITHUB_REPOSITORY=example/site \
     GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
     bash "$package_dir/bin/deploy" 2>&1) || true
 }
@@ -937,27 +972,28 @@ expect "rollback: a wrong value is refused" "$out" 'rollback must be true or fal
 # that passes the checks with a warning and deploys with two more.
 cat >"$work/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
-if grep -q '^export DEPLOY_PHASE=check$'; then
+# All of the input, as ssh reads it: the scripts are larger than a pipe holds.
+if grep -q '^export DEPLOY_PHASE=check$' <<<"$(cat)"; then
   printf '::group::Checks before any change\n::warning::Configuration was changed on ~/web since the last deploy; drush deploy overwrites it: system.site.\r\n'
 else
-  printf '::group::Checks after the deploy\n::warning::3 errors were logged on ~/web during the deploy.\n::warning::Development modules are on in stage (~/web): devel.\n::warning::A fourth.\n'
+  printf '::group::Checks after the deploy\n::warning::3 errors were logged on ~/web during the deploy.\n::warning::Development modules are on in staging (~/web): devel.\n::warning::A fourth.\n'
 fi
 SSH
 warned=$(project warned '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
-  stage:
+  staging:
     drupal: [ { host: h, user: d } ]')
 : >"$work/state-warnings"
 out=$( (cd "$warned" && PATH="$work/bin:$PATH" GITHUB_ACTIONS=true DEPLOY_STATE="$work/state-warnings" \
-  DEPLOY_ENVIRONMENT=stage GITHUB_REPOSITORY=example/site GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
+  DEPLOY_ENVIRONMENT=staging GITHUB_REPOSITORY=example/site GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 \
   GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main bash "$package_dir/bin/deploy" 2>&1) || true)
 expect "the checks run first" "$out" '^== d@h: drupal, checks$'
-expect "then the deploy" "$out" '^Deployed main \(0123456\) to stage\.$'
+expect "then the deploy" "$out" '^Deployed main \(0123456\) to staging\.$'
 out=$(notify production success "" "$work/state-warnings")
 expect "notify: how many warnings" "$out" 'Warnings \(4\):'
 expect "notify: the first warning, without the carriage return" "$out" '^• Configuration was changed on ~/web since the last deploy; drush deploy overwrites it: system\.site\.$'
-expect "notify: three warnings shown" "$out" '^• Development modules are on in stage \(~/web\): devel\.$'
+expect "notify: three warnings shown" "$out" '^• Development modules are on in staging \(~/web\): devel\.$'
 expect_not "notify: not the fourth" "$out" '^• A fourth\.$'
 expect "notify: the rest counted" "$out" '^… and 1 more in the run log\.$'
 

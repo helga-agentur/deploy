@@ -118,6 +118,75 @@ commit_file() {
   fi
 }
 
+# Prints the files below the folder $1 of the commit to deploy, one per
+# line, links included (see in_commit).
+commit_files() {
+  if git cat-file -e "$sha^{commit}" 2>/dev/null; then
+    if [ "$(git cat-file -t "$sha:$1" 2>/dev/null)" = tree ]; then
+      git -c core.quotePath=false ls-tree -r --name-only "$sha:$1" | sed "s#^#$1/#"
+    fi
+  elif [ -d "$1" ]; then
+    find "$1" ! -type d | LC_ALL=C sort
+  fi
+}
+
+# Whether $1 is a link in the commit to deploy (see in_commit).
+commit_link() {
+  if git cat-file -e "$sha^{commit}" 2>/dev/null; then
+    [ "$(git ls-tree "$sha" -- "$1" | cut -c1-6)" = 120000 ]
+  else
+    [ -L "$1" ]
+  fi
+}
+
+# The files of deploy/, each in the folder of the program that reads it (see
+# the README): Composer's scaffold reads those of apache/, the deploy the
+# others.
+deploy_files="apache/prepend.htaccess apache/append.htaccess apache/append.robots.txt apache-decoupled/routing.htaccess cron/crontab modsecurity/waf.conf php/php.ini"
+
+# Fails on a file of deploy/ that nothing would read, without a word: one
+# that the deploy does not know, or one of deploy/apache/ that composer.json
+# does not give to Composer's scaffold, which writes .htaccess and
+# robots.txt into Drupal's web root. Also on a link there, which the
+# servers read as git keeps it (its target's name), and on a file of
+# deploy/ that composer.json maps and the commit lacks, which would stop
+# composer install on each server.
+check_deploy_files() {
+  local file known name target operation
+  if in_commit deploy && ! in_commit deploy tree; then
+    fail "deploy is no folder in the commit: the files for the servers lie in the folder deploy/ (see the README of helga-agentur/drupal-deploy)."
+  fi
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    known=0
+    for name in $deploy_files; do
+      if [ "deploy/$name" = "$file" ]; then
+        known=1
+      fi
+    done
+    [ "$known" = 1 ] ||
+      fail "Nothing reads $file: the files of deploy/ are $(sed -e 's/ /, /g' -e 's/\(.*\), /\1 and /' <<<"$deploy_files"), each in the folder of its program (see the README of helga-agentur/drupal-deploy)."
+    if commit_link "$file"; then
+      fail "$file is a link in the commit, and the servers would read its target's name: put the file itself there."
+    fi
+    case ${file#deploy/} in
+      apache/prepend.htaccess) target=.htaccess operation=prepend ;;
+      apache/append.htaccess) target=.htaccess operation=append ;;
+      apache/append.robots.txt) target=robots.txt operation=append ;;
+      *) continue ;;
+    esac
+    commit_file composer.json | jq -e --arg target "[web-root]/$target" --arg operation "$operation" --arg file "$file" '
+      .extra["drupal-scaffold"]["file-mapping"][$target] | objects | .[$operation] | strings
+      | ltrimstr("./") == $file' >/dev/null 2>&1 ||
+      fail "Composer's scaffold reads $file only where composer.json maps it, and it does not: add \"$operation\": \"$file\" to \"[web-root]/$target\" in extra.drupal-scaffold.file-mapping."
+  done < <(commit_files deploy)
+  while IFS= read -r file; do
+    [ -z "$file" ] || in_commit "$file" ||
+      fail "composer.json maps $file in extra.drupal-scaffold.file-mapping, and the commit lacks it: Composer's scaffold would stop composer install on each server."
+  done < <(commit_file composer.json | jq -r '[.extra["drupal-scaffold"]["file-mapping"]? // {} | .. | strings
+    | ltrimstr("./") | select(startswith("deploy/"))] | unique[]' 2>/dev/null)
+}
+
 # Whether the paths $1 and $2 are the same or one lies in the other.
 overlaps() {
   [ "$1" = "$2" ] || [[ $1 == "$2"/* ]] || [[ $2 == "$1"/* ]]
@@ -182,6 +251,11 @@ check_website() {
       if overlaps "$link" "$own_path" || { [ "$decoupled" = 1 ] && overlaps "$link" "$own_webroot"; }; then
         fail "links of $user@$host in $config_file: $link would replace the checkout or the web root."
       fi
+      # The deploy writes these from deploy/ and applies them on OpsOne.
+      case $link in
+        cnf | cnf/php.ini | cnf/waf.conf)
+          fail "links of $user@$host in $config_file: the deploy writes ~/cnf/php.ini and ~/cnf/waf.conf from deploy/php/php.ini and deploy/modsecurity/waf.conf: remove the link $link." ;;
+      esac
       while IFS= read -r other; do
         if [ -n "$other" ] && overlaps "$link" "$other"; then
           fail "links of $user@$host in $config_file: $link and $other lie in each other."
@@ -244,9 +318,9 @@ cron_field() {
   done
 }
 
-# Sets $cron_jobs from the jobs of $files_dir/crontab in the commit: one line per
-# job, its time fields, a tab, its command. Refuses what cron would read
-# otherwise than meant.
+# Sets $cron_jobs from the jobs of deploy/cron/crontab in the commit: one
+# line per job, its time fields, a tab, its command. Refuses what cron would
+# read otherwise than meant.
 read_cron_jobs() {
   local line number=0 schedule command index quoted
   local quote="'" escaped="'\\''"
@@ -265,10 +339,10 @@ read_cron_jobs() {
       continue
     fi
     if [[ $line =~ $variable ]]; then
-      fail "$files_dir/crontab, line $number: a variable applies to the lines after it in the website's crontab, also to lines that are not the project's. The jobs run in a login shell: set environment values in its profile."
+      fail "deploy/cron/crontab, line $number: a variable applies to the lines after it in the website's crontab, also to lines that are not the project's. The jobs run in a login shell: set environment values in its profile."
     fi
     [[ $line =~ $job ]] ||
-      fail "$files_dir/crontab, line $number: a job needs five time fields (or @hourly, @daily, …) and a command."
+      fail "deploy/cron/crontab, line $number: a job needs five time fields (or @hourly, @daily, …) and a command."
     schedule=${BASH_REMATCH[1]}
     command=${BASH_REMATCH[4]}
     if [[ $schedule != @* ]]; then
@@ -277,21 +351,21 @@ read_cron_jobs() {
       read -r -a fields <<<"$schedule"
       for index in 0 1 2 3 4; do
         cron_field "${fields[$index]}" "$index" ||
-          fail "$files_dir/crontab, line $number: \"${fields[$index]}\" is no $(cut -d, -f$((index + 1)) <<<"minute,hour,day of the month,month,day of the week") (numbers in its range, with -, / and commas, or a name such as jan or mon alone)."
+          fail "deploy/cron/crontab, line $number: \"${fields[$index]}\" is no $(cut -d, -f$((index + 1)) <<<"minute,hour,day of the month,month,day of the week") (numbers in its range, with -, / and commas, or a name such as jan or mon alone)."
       done
       schedule="${fields[*]}"
     fi
     if [[ $command =~ $percent ]]; then
-      fail "$files_dir/crontab, line $number: cron turns a % into a new line; write \\%."
+      fail "deploy/cron/crontab, line $number: cron turns a % into a new line; write \\%."
     fi
     # Cron cuts long lines, and the server adds its own part to each, with
     # each ' of the command as '\''. The two in variables: bash versions
     # read quotes inside ${command//…} differently.
     quoted=${command//$quote/$escaped}
     [ "${#quoted}" -le 500 ] ||
-      fail "$files_dir/crontab, line $number: the command is longer than 500 characters (a ' counts four); put it into a script of the project."
+      fail "deploy/cron/crontab, line $number: the command is longer than 500 characters (a ' counts four); put it into a script of the project."
     cron_jobs+="$schedule"$'\t'"$command"$'\n'
-  done < <(commit_file "$files_dir/crontab")
+  done < <(commit_file deploy/cron/crontab)
   cron_jobs=${cron_jobs%$'\n'}
 }
 
@@ -323,25 +397,6 @@ load_settings() {
   ' <<<"$config" | head -n 5 | paste -sd ',' - | sed 's/,/, /g')
   [ -z "$unknown" ] || fail "$config_file has keys it does not know (misspelled?): $unknown."
 
-  # The files for the servers: deploy/ since v0.6.0, conf/ before. A commit
-  # that still has them in conf/ would lose its cron jobs on the servers
-  # without a word, unless a rollback goes back to it: up to v0.5.0 they were
-  # read there.
-  local name old=""
-  for name in crontab routing.htaccess; do
-    if [ -z "$old" ] && in_commit "conf/$name"; then
-      old=conf/$name
-    fi
-  done
-  files_dir=deploy
-  if [ -n "$old" ] && [ "$rollback" = 1 ]; then
-    files_dir=conf
-  elif [ -n "$old" ]; then
-    fail "$old: the deploy reads the files for the servers in deploy/ since v0.6.0. Move each file of conf/ there (mkdir -p deploy, then git mv conf/<file> deploy/<file>), and change the paths that name them: commands and links in $config_file, DDEV's PHP_INI_SCAN_DIR. See \"Files for the servers\" in the README."
-  elif in_commit deploy/conf tree; then
-    fail "deploy/conf/: git mv conf deploy put the folder inside deploy/, where the deploy does not look. Move its files up (git mv deploy/conf/<file> deploy/<file>)."
-  fi
-
   check_type tags 'type == "string"' 'stable, release or any'
   check_type app_dir 'type == "string"' 'a folder of the project'
   check_type docroot 'type == "string"' 'a folder of the project'
@@ -368,7 +423,7 @@ load_settings() {
     stable | release | any) ;;
     *) fail "tags of $environment in $config_file must be stable, release or any, not \"$tags\"." ;;
   esac
-  # An environment that takes any commit, such as stage, expects a branch
+  # An environment that takes any commit, such as staging, expects a branch
   # beside main now and then.
   get_setting older_code older_code "$([ "$tags" = any ] && echo warn || echo stop)"
   case "$older_code" in
@@ -418,8 +473,8 @@ load_settings() {
       fail "The project is decoupled, but $app_dir/package-lock.json is missing: npm ci needs it."
     commit_file "$app_dir/package.json" | jq -e '.scripts.build | strings' >/dev/null 2>&1 ||
       fail "The project is decoupled, but $app_dir/package.json has no build script."
-    commit_file "$files_dir/routing.htaccess" | grep -q '127\.0\.0\.1:3000' ||
-      fail "The project is decoupled, but $files_dir/routing.htaccess with its proxy to 127.0.0.1:3000 is missing."
+    commit_file deploy/apache-decoupled/routing.htaccess | grep -q '127\.0\.0\.1:3000' ||
+      fail "The project is decoupled, but deploy/apache-decoupled/routing.htaccess with its proxy to 127.0.0.1:3000 is missing."
   fi
 
   local is_production=false
@@ -440,12 +495,18 @@ load_settings() {
   get_setting docroot docroot web
   relative_path "$docroot" || fail "docroot in $config_file must be a plain relative path (see the README)."
   in_commit "$docroot" tree || fail "docroot in $config_file: the folder $docroot is not in the commit."
+  # Drupal's settings of each environment, where Composer's scaffold writes
+  # settings.php from settings/ (see the README): DRUPAL_ENVIRONMENT picks
+  # the file, and without it Drupal stops after the checkout.
+  if in_commit settings/assets/settings.php && ! in_commit "settings/settings.$environment.php"; then
+    fail "settings/settings.$environment.php is not in the commit, and Drupal picks the settings of $environment from it (DRUPAL_ENVIRONMENT): add it, or name the environment in $config_file after the file."
+  fi
   get_setting theme theme ""
   if [ -n "$theme" ]; then
     relative_path "$theme" || fail "theme in $config_file must be a plain relative path (see the README)."
     in_commit "$theme" tree || fail "theme in $config_file: the folder $theme is not in the commit."
   fi
-  get_setting theme_script theme_script live
+  get_setting theme_script theme_script build
   if [ -n "$theme" ]; then
     [[ $theme_script =~ ^[A-Za-z0-9:._-]+$ ]] || fail "theme_script in $config_file must name an npm script."
     in_commit "$theme/package-lock.json" || in_commit "$theme/npm-shrinkwrap.json" ||
@@ -454,24 +515,9 @@ load_settings() {
       fail "theme_script in $config_file: $theme/package.json has no script \"$theme_script\"."
   fi
   get_setting commands commands ""
-  # A command that still reads conf/ after the files moved would fail on the
-  # servers after drush deploy, in maintenance mode. The commands run in the
-  # checkout: ./conf, $PWD/conf and conf are the same folder.
-  if [ "$files_dir" = deploy ] && ! in_commit conf; then
-    local command path stale='(^|[^[:alnum:]_./~$-])conf([^[:alnum:]_.=-]|$)'
-    while IFS= read -r command; do
-      [[ ! $command =~ ^[[:space:]]*# ]] || continue
-      path=${command//\$\{PWD\}\//}
-      path=${path//\$PWD\//}
-      path=${path//\$(pwd)\//}
-      path=${path//.\//}
-      if [[ $path =~ $stale ]]; then
-        fail "commands in $config_file: \"$command\" names conf, which is not in the commit: the files for the servers are in deploy/ since v0.6.0."
-      fi
-    done <<<"$commands"
-  fi
+  check_deploy_files
   cron_jobs=""
-  if in_commit "$files_dir/crontab"; then
+  if in_commit deploy/cron/crontab; then
     read_cron_jobs
   fi
 
@@ -600,7 +646,6 @@ build_env() {
     add_env DEPLOY_THEME_SCRIPT "$theme_script"
     add_env DEPLOY_COMMANDS "$commands"
     add_env DEPLOY_CRON "$cron_jobs"
-    add_env DEPLOY_FILES "$files_dir"
     add_env DEPLOY_RESTORE_DUMP "$restore_dump"
     add_env DEPLOY_CONFIG_CHANGES "$config_changes"
     add_env DEPLOY_STATUS_REPORT "$status_report"
@@ -792,13 +837,10 @@ say "Deploying $repository at $ref_name (${sha:0:7}) to $environment."
 if [ "$rollback" = 1 ]; then
   say "Rollback: older code may replace newer code on the websites$([ "$restore_dump" = 1 ] && echo "; each Drupal website gets back the dump from before the deploy it undoes")."
 fi
-if [ "$files_dir" = conf ]; then
-  say "The commit is from before deploy/: its files for the servers are read in conf/."
-fi
 say "Decoupled: $([ "$decoupled" = 1 ] && echo "yes, app in $app_dir/" || echo no)."
 say "The servers fetch with: $([ -n "${DEPLOY_GITHUB_TOKEN:-}" ] && echo "a token" || echo "their deploy keys")."
 if [ -n "$cron_jobs" ]; then
-  say "Cron jobs from $files_dir/crontab: $(wc -l <<<"$cron_jobs" | tr -d ' ')."
+  say "Cron jobs from deploy/cron/crontab: $(wc -l <<<"$cron_jobs" | tr -d ' ')."
 fi
 
 if [ "$dry_run" != 1 ]; then

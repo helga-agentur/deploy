@@ -5,54 +5,55 @@
 slack:
   channel: C0123456789
 
-# PHP's settings: deploy/php.ini plus sodium, which turbo-next needs and
-# OpsOne's PHP has installed but not loaded. Written, not linked: DDEV loads
-# deploy/php.ini too and has sodium built in. PHP reads the file only after a
-# reload (85: the PHP version).
-commands:
-  - (cat deploy/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini
-  - sudo /usr/sbin/service php85-$(id -un) reload
+# deploy/apache-decoupled/routing.htaccess becomes the .htaccess of each
+# Drupal website's webroot. On OpsOne, the deploy writes deploy/php/php.ini
+# and deploy/modsecurity/waf.conf (OpsOne's recommended firewall rules and
+# turbo-next's for JSON:API and the form's file upload) into each Drupal
+# website's ~/cnf and applies them.
 
 known_hosts:
   - server.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
 
 environments:
-  stage:
+  staging:
     drupal:
       - host: server.example.com
-        user: example-stage
+        user: example-staging
         path: project          # the checkout, in the website's home
         webroot: www           # gets the routing .htaccess and the link cms
-        url: https://stage.example.com
+        url: https://staging.example.com
+        checks: [/cms/user/login]  # the url reaches the app; Drupal is below /cms
     app:
       - host: server.example.com
-        user: example-stage-node
+        user: example-staging-node
         port: 40001            # the app website's port; the routing proxies to it
         entry: app.js          # the file the website's Node.js daemon starts
-        restart: sudo /usr/bin/monit monitor nodejs-example-stage-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-stage-node restart
+        restart: sudo /usr/bin/monit monitor nodejs-example-staging-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-staging-node restart
   integration:
     drupal:
       - host: server.example.com
-        user: example-int
+        user: example-integration
         path: project
         webroot: www
         url: https://integration.example.com
+        checks: [/cms/user/login]  # the url reaches the app; Drupal is below /cms
     app:
       - host: server.example.com
-        user: example-int-node
+        user: example-integration-node
         port: 40002
         entry: app.js
-        restart: sudo /usr/bin/monit monitor nodejs-example-int-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-int-node restart
+        restart: sudo /usr/bin/monit monitor nodejs-example-integration-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-integration-node restart
   production:
     drupal:
       - host: server.example.com
-        user: example-live
+        user: example-production
         path: project
         webroot: www
         url: https://www.example.com
+        checks: [/cms/user/login]  # the url reaches the app; Drupal is below /cms
     app:
       - host: server.example.com
-        user: example-live-node
+        user: example-production-node
         port: 40003
         entry: app.js
-        restart: sudo /usr/bin/monit monitor nodejs-example-live-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-live-node restart
+        restart: sudo /usr/bin/monit monitor nodejs-example-production-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-production-node restart

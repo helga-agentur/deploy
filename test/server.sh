@@ -2,8 +2,10 @@
 # Checks parts of server/common.sh and server/drupal.sh without a server:
 # the order of commits, the check of a dump, the records of the deploys and
 # the dump a rollback restores, the time limits, the checks of changed
-# configuration and of the status report with a stand-in drush, and the
-# marks of the web root's .htaccess.
+# configuration and of the status report with a stand-in drush, the
+# environment's name, the mark of the web root's .htaccess, the files of
+# deploy/ that OpsOne's ~/cnf takes, the write protection of the site
+# folders and the check of the services files.
 # Run: bash test/server.sh
 
 set -euo pipefail
@@ -28,18 +30,6 @@ expect() {
   fi
 }
 
-check() {
-  local name=$1 actual=$2 expected=$3
-  if [ "$actual" = "$expected" ]; then
-    passed=$((passed + 1))
-  else
-    failed=$((failed + 1))
-    echo "FAIL: $name"
-    echo "  expected: $expected"
-    echo "  actual:   $actual"
-  fi
-}
-
 expect_not() {
   local name=$1 output=$2 pattern=$3
   if grep -qE -- "$pattern" <<<"$output"; then
@@ -54,18 +44,22 @@ expect_not() {
 # Runs the shell code $1 with the server scripts loaded and the variables
 # a deploy gets, in a subshell; prints its output and "exit N".
 run() {
+  # Outside && and ||: set -e holds in the subshell as on the server.
+  set +e
   (
     set -euo pipefail
     # shellcheck source=../server/common.sh
     . "$package_dir/server/common.sh"
     # shellcheck source=../server/drupal.sh
     . "$package_dir/server/drupal.sh"
-    DEPLOY_ENVIRONMENT=stage DEPLOY_PATH=web DEPLOY_REF=main DEPLOY_SHA=${sha:-} DEPLOY_PHASE=deploy
+    DEPLOY_ENVIRONMENT=staging DEPLOY_PATH=web DEPLOY_REF=main DEPLOY_SHA=${sha:-} DEPLOY_PHASE=deploy
     DEPLOY_ROLLBACK=0 DEPLOY_OLDER_CODE=stop DEPLOY_CONFIG_CHANGES=warn DEPLOY_STATUS_REPORT=warn
     DEPLOY_DEV_MODULES="" DEPLOY_TIMEOUTS="" DEPLOY_ACTOR=someone DEPLOY_RUN_URL=https://example/runs/1
+    sha=${sha:-}
     short=${sha:0:7}
     eval "$1"
-  ) 2>&1 && echo "exit 0" || echo "exit $?"
+  ) 2>&1
+  echo "exit $?"
 }
 
 # The order of commits: a, then b; c beside b (a branch from a); d after b
@@ -262,7 +256,7 @@ expect "status: errors logged since the deploy began" "$out" '^::warning::2 erro
 expect "status: a critical error counts" "$out" '^14	php	Critical after$'
 expect_not "status: a notice does not" "$out" 'Not an error'
 expect_not "status: not the errors from before" "$out" 'Before the deploy'
-expect "status: development modules" "$out" '^::warning::Development modules are on in stage \(~/web\): devel\.'
+expect "status: development modules" "$out" '^::warning::Development modules are on in staging \(~/web\): devel\.'
 expect "status: the configuration kept for the next deploy" "$(cat "$HOME/.deploy/web.config-status")" '^views\.view\.content	Only in DB$'
 out=$(after 'Cron maintenance tasks' 10 "DEPLOY_STATUS_REPORT=stop;")
 expect "status: stop fails the deploy" "$out" "^::error::Drupal's status report on ~/web has errors it did not have before the deploy: Trusted Host Settings\\. The site runs"
@@ -270,41 +264,406 @@ out=$(after $'Cron maintenance tasks\nTrusted Host Settings' 14 "DEPLOY_STATUS_R
 expect "status: no new error" "$out" "^Drupal's status report has no new errors\\.$"
 expect "status: nothing logged since" "$out" '^No errors were logged during the deploy\.$'
 
-# The web root's .htaccess counts as a deploy's when a line of it is a
-# mark of any version (each wrote it as the first line):
-# helga-agentur/deploy up to v0.2.0, conf/ up to v0.5.0.
+# DRUPAL_ENVIRONMENT, by which Drupal picks its settings, names the
+# environment the deploy goes to (staging in run()), exported for Drush and the
+# cron jobs.
+out=$(run 'unset DRUPAL_ENVIRONMENT; check_environment')
+expect "environment: missing stops" "$out" '^::error::DRUPAL_ENVIRONMENT is missing in the login shell of .*: set it to staging in the website.s environment'
+out=$(run 'unset DRUPAL_ENVIRONMENT; DRUPAL_ENVIRONMENT=staging; check_environment')
+expect "environment: not exported stops" "$out" '^::error::DRUPAL_ENVIRONMENT is missing in the login shell'
+out=$(run 'export DRUPAL_ENVIRONMENT=""; check_environment')
+expect "environment: empty stops" "$out" '^::error::DRUPAL_ENVIRONMENT is missing in the login shell'
+out=$(run 'export DRUPAL_ENVIRONMENT=production; check_environment')
+expect "environment: another one stops" "$out" '^::error::DRUPAL_ENVIRONMENT is "production" for .*, but the deploy goes to staging'
+out=$(run 'export DRUPAL_ENVIRONMENT=staging; check_environment')
+expect "environment: the deploy's passes" "$out" '^exit 0$'
+
+# The web root's .htaccess counts as a deploy's when its first line is a
+# mark of the deploy's, from whichever file of the project.
 htaccess="$work/htaccess"
-for mark in \
-  "# Written by helga-agentur/deploy from conf/routing.htaccess with port 3000; changes are overwritten." \
-  "# Written by helga-agentur/drupal-deploy from conf/routing.htaccess with port 41387; changes are overwritten." \
-  "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess with port 3000; changes are overwritten."; do
-  printf '%s\n%s\n' "$mark" 'RewriteEngine on' >"$htaccess"
-  out=$(run 'routing_written "'"$htaccess"'"')
-  expect "routing mark: ${mark:12:50}… is a deploy's" "$out" '^exit 0$'
-done
+printf '%s\n%s\n' "# Written by helga-agentur/drupal-deploy from deploy/apache-decoupled/routing.htaccess with port 3000; changes are overwritten." \
+  'RewriteEngine on' >"$htaccess"
+out=$(run 'routing_written "'"$htaccess"'"')
+expect "routing mark: the deploy's" "$out" '^exit 0$'
+printf '%s\n' "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess with port 3000; changes are overwritten." >"$htaccess"
+out=$(run 'routing_written "'"$htaccess"'"')
+expect "routing mark: the deploy's, from another file of the project" "$out" '^exit 0$'
 for foreign in \
   "RewriteEngine on" \
-  "# Written by someone from deploy/routing.htaccess" \
-  "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess.bak" \
-  "  # Written by helga-agentur/drupal-deploy from deploy/routing.htaccess"; do
+  "# Written by helga-agentur/deploy from deploy/apache-decoupled/routing.htaccess with port 3000; changes are overwritten." \
+  "# Written by helga-agentur/drupal-deploy from deploy/apache-decoupled/routing.htaccess" \
+  "  # Written by helga-agentur/drupal-deploy from deploy/apache-decoupled/routing.htaccess with port 3000"; do
   printf '%s\n' "$foreign" >"$htaccess"
   out=$(run 'routing_written "'"$htaccess"'"')
-  expect "routing mark: \"$foreign\" is not a deploy's" "$out" '^exit 1$'
+  expect "routing mark: \"${foreign:0:60}…\" is not the deploy's" "$out" '^exit 1$'
 done
+printf '%s\n%s\n' 'RewriteEngine on' "# Written by helga-agentur/drupal-deploy from deploy/apache-decoupled/routing.htaccess with port 3000" >"$htaccess"
+out=$(run 'routing_written "'"$htaccess"'"')
+expect "routing mark: not on the first line" "$out" '^exit 1$'
+: >"$htaccess"
+out=$(run 'routing_written "'"$htaccess"'"')
+expect "routing mark: an empty file is not the deploy's" "$out" '^exit 1$'
 
-# What the routing step writes first: the mark, which this version knows,
-# and v0.5.0's, which v0.3.0 to v0.5.0 look for (grep -F) in a rollback to
-# one of their tags; in a rollback to a commit with conf/ the mark is
-# theirs already.
-out=$(run 'DEPLOY_APP_PORT=41387; routing_head >"'"$htaccess"'"; routing_written "'"$htaccess"'"')
-expect "routing head: a deploy's" "$out" '^exit 0$'
-check "routing head: the mark first" "$(head -n 1 "$htaccess")" \
-  "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess with port 41387; changes are overwritten."
-check "routing head: v0.5.0 accepts it" \
-  "$(grep -cF "# Written by helga-agentur/drupal-deploy from conf/routing.htaccess" "$htaccess")" 1
-out=$(run 'DEPLOY_APP_PORT=3000; DEPLOY_FILES=conf; routing_head >"'"$htaccess"'"')
-check "routing head, rollback to conf/: the old mark alone" "$(cat "$htaccess")" \
-  "# Written by helga-agentur/drupal-deploy from conf/routing.htaccess with port 3000; changes are overwritten."
+# The files that the deploy writes into OpsOne's ~/cnf. Stand-ins: php
+# complains about a line "broken" in a php.ini it scans and has the
+# extensions folder $EXT_DIR; composer says each extension in $REQUIRE is
+# missing unless a php.ini it scans loads it; sudo logs each call, and
+# SUDO_DENY refuses, WAF_FAIL fails waf-apply, RELOAD_FAIL fails the reload
+# and WAF_BUSY makes waf-apply find another apply that many times.
+files="$work/files"
+git init -q "$files"
+in_files() {
+  git -C "$files" add -A
+  git -C "$files" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q --allow-empty -m "$1"
+  git -C "$files" rev-parse HEAD
+}
+printf '{}\n' >"$files/composer.json"
+printf '{}\n' >"$files/composer.lock"
+no_files=$(in_files none)
+mkdir -p "$files/deploy/modsecurity" "$files/deploy/php"
+printf 'SecRule REQUEST_URI "@beginsWith /x" \\\n    "id:10001,phase:1,deny"\n' >"$files/deploy/modsecurity/waf.conf"
+printf 'memory_limit = 512M\n' >"$files/deploy/php/php.ini"
+with_files=$(in_files files)
+printf 'memory_limit = 512M\nbroken\n' >"$files/deploy/php/php.ini"
+broken_ini=$(in_files broken)
+printf 'memory_limit = 512M\n' >"$files/deploy/php/php.ini"
+printf '<IfModule security2_module>\nSecRuleEngine On\n</IfModule>\n  # indented\nInclude /etc/x.conf\n' >"$files/deploy/modsecurity/waf.conf"
+bad_waf=$(in_files bad-waf)
+cat >"$work/bin/php" <<'EOF'
+#!/usr/bin/env bash
+case "${2:-}" in
+  *extension_dir*) echo "$EXT_DIR"; exit 0 ;;
+esac
+IFS=: read -ra dirs <<<"${PHP_INI_SCAN_DIR:-}"
+if [ "${1:-}" = -m ]; then
+  printf '[PHP Modules]\nCore\n'
+  for dir in "${dirs[@]}"; do
+    if [ -n "$dir" ]; then
+      cat "$dir"/*.ini 2>/dev/null | sed -n 's/^extension = \(.*\)\.so$/\1/p'
+    fi
+  done
+  printf '\n[Zend Modules]\n'
+  exit 0
+fi
+for dir in "${dirs[@]}"; do
+  if [ -n "$dir" ] && grep -qs '^broken' "$dir/php.ini"; then
+    echo "PHP:  syntax error, unexpected end of file in $dir/php.ini on line 3"
+  fi
+done
+EOF
+cat >"$work/bin/composer" <<'EOF'
+#!/usr/bin/env bash
+loaded=" "
+IFS=: read -ra dirs <<<"${PHP_INI_SCAN_DIR:-}"
+for dir in "${dirs[@]}"; do
+  if [ -n "$dir" ]; then
+    loaded+="$(cat "$dir"/*.ini 2>/dev/null | sed -n 's/^extension = \(.*\)\.so$/\1/p' | tr '\n' ' ')"
+  fi
+done
+echo "No vendor dir present, checking non-dev platform requirements from the lock file"
+echo "php           8.5.13    success"
+code=0
+for extension in ${REQUIRE:-}; do
+  if [[ $loaded == *" $extension "* ]]; then
+    echo "ext-$extension    8.5.13    success"
+  else
+    echo "ext-$extension    n/a    __root__ requires ext-$extension (*)    missing "
+    code=2
+  fi
+done
+exit "$code"
+EOF
+cat >"$work/bin/sudo" <<'EOF'
+#!/usr/bin/env bash
+echo "sudo $*" >>"$SUDO_LOG"
+[ "$1" = -n ] && shift
+if [ "$1" = -l ]; then
+  [ -z "${SUDO_DENY:-}" ]
+  exit
+fi
+case "$*" in
+  *waf-apply*)
+    busy=$(cat "$SUDO_LOG.busy" 2>/dev/null || echo 0)
+    if [ "$busy" -lt "${WAF_BUSY:-0}" ]; then
+      echo $((busy + 1)) >"$SUDO_LOG.busy"
+      echo "Another configtest is already running."
+      exit 1
+    fi
+    if [ -n "${WAF_FAIL:-}" ]; then
+      echo "Configuration test failed."
+      exit 1
+    fi
+    echo "WAF configuration test successful. Configuration applied." ;;
+  *reload*)
+    [ -z "${RELOAD_FAIL:-}" ] ;;
+esac
+EOF
+chmod +x "$work/bin/php" "$work/bin/composer" "$work/bin/sudo"
+mkdir -p "$work/ext" "$work/etc-php"
+touch "$work/ext/sodium.so" "$work/ext/redis.so"
+export SUDO_LOG="$work/sudo.log" EXT_DIR="$work/ext"
+opsone_scan=":$work/etc-php/:$HOME/cnf/"
+cnf() {
+  : >"$SUDO_LOG"
+  rm -f "$SUDO_LOG.busy"
+  sha=$1 PATH="$work/bin:$PATH" PHP_INI_SCAN_DIR=${SCAN-$opsone_scan} run "cd '$files'; DEPLOY_COMPOSER_DEV=0; export PHP_VERSION=php85; sleep() { :; }; $2"
+}
+rm -rf "$HOME/cnf"
+mkdir -p "$HOME/cnf"
+
+out=$(SCAN="" cnf "$no_files" 'settle_php; echo "ini=$DEPLOY_PHP_INI"')
+expect "php: where PHP does not read ~/cnf, a commit without deploy/php/php.ini passes" "$out" '^ini=0$'
+out=$(SCAN="" cnf "$with_files" settle_php)
+expect "php: where PHP does not read ~/cnf, deploy/php/php.ini stops" "$out" "which PHP here does not read \(PHP_INI_SCAN_DIR\): the deploy supports websites of OpsOne's Managed Server only"
+out=$(SCAN="" REQUIRE=sodium cnf "$no_files" settle_php)
+expect "php: where PHP does not read ~/cnf, a missing extension stops" "$out" 'does not meet what [0-9a-f]{7} requires'
+out=$(cnf "$no_files" 'echo x >"$HOME/.deploy/x"; next_scan_dir "$HOME/.deploy/x"; echo "$DEPLOY_PHP_SCAN"')
+expect "php: the PHP of the deploy reads its folder in place of ~/cnf" "$out" "^:$work/etc-php/:$HOME/\.deploy/php-ini$"
+out=$(REQUIRE=sodium cnf "$with_files" 'settle_php; echo "ini=$DEPLOY_PHP_INI extensions=$DEPLOY_PHP_EXTENSIONS"; cat "$HOME/.deploy/php.ini.next"')
+expect "php: an extension that OpsOne has but does not load is loaded" "$out" '^ini=1 extensions=sodium$'
+expect "php: the file starts with the mark" "$out" '^; Written by helga-agentur/drupal-deploy from deploy/php/php\.ini and composer\.lock'
+expect "php: the file has deploy/php/php.ini" "$out" '^memory_limit = 512M$'
+expect "php: the file loads the extension" "$out" '^extension = sodium\.so$'
+expect_not "php: the folder for the check is gone" "$(ls -A "$HOME/.deploy")" '^php-ini$'
+out=$(REQUIRE="sodium ldap" cnf "$with_files" settle_php)
+expect "php: an extension OpsOne lacks stops" "$out" 'ext-ldap +n/a'
+expect "php: and says what the commit requires" "$out" 'does not meet what [0-9a-f]{7} requires'
+expect_not "php: the extension that loads is not listed" "$out" 'ext-sodium'
+out=$(cnf "$broken_ini" settle_php)
+expect "php: a php.ini PHP cannot read stops" "$out" 'syntax error, unexpected end of file in ~/cnf/php\.ini on line 3'
+expect "php: and says why" "$out" 'PHP does not start cleanly with what it would read after the deploy \(above\): the ~/cnf/php\.ini that the deploy writes'
+printf '; comments only\n' >"$HOME/cnf/php.ini"
+out=$(cnf "$no_files" 'settle_php; echo "ini=$DEPLOY_PHP_INI"')
+expect "php: nothing to write leaves a ~/cnf/php.ini no deploy wrote" "$out" '^ini=0$'
+printf '; Written by helga-agentur/drupal-deploy from deploy/php/php.ini and composer.lock: x\n' >"$HOME/cnf/php.ini"
+out=$(cnf "$no_files" 'settle_php; echo "ini=$DEPLOY_PHP_INI"')
+expect "php: a ~/cnf/php.ini of a deploy is kept in step" "$out" '^ini=1$'
+out=$(run 'cnf_written waf.conf')
+expect "php: a missing file is no deploy's" "$out" '^exit 1$'
+printf '# Written by helga-agentur/drupal-deploy from deploy/modsecurity/waf.conf: x\n' >"$HOME/cnf/waf.conf"
+out=$(run 'cnf_written waf.conf')
+expect "waf: the mark is found" "$out" '^exit 0$'
+
+out=$(cnf "$bad_waf" 'settle_php; check_server_files')
+expect "waf: lines that waf-apply refuses stop before any change" "$out" 'waf-apply takes no such lines \(above\) from deploy/modsecurity/waf\.conf'
+expect "waf: <IfModule> is refused" "$out" '^<IfModule security2_module>$'
+expect "waf: Include is refused" "$out" '^Include /etc/x\.conf$'
+expect "waf: an indented comment is refused" "$out" '^  # indented$'
+expect_not "waf: a rule is taken" "$out" '^SecRuleEngine On$'
+out=$(cnf "$with_files" 'settle_php; check_server_files')
+expect "waf: a rule over two lines is taken" "$out" '^exit 0$'
+expect "cnf: the checks ask sudo for waf-apply" "$(cat "$SUDO_LOG")" '^sudo -n -l /usr/local/vzscripts/waf-apply$'
+expect "cnf: and for the reload of the website's PHP" "$(cat "$SUDO_LOG")" "^sudo -n -l /usr/sbin/service php85-$(id -un) reload$"
+out=$(SUDO_DENY=1 cnf "$with_files" 'settle_php; check_server_files')
+expect "cnf: no right to apply stops" "$out" 'may not run "sudo /usr/local/vzscripts/waf-apply", which applies ~/cnf/waf\.conf on OpsOne'
+out=$(cnf "$with_files" 'settle_php; unset PHP_VERSION; check_server_files')
+expect "cnf: no PHP_VERSION stops" "$out" "PHP_VERSION, by which OpsOne names the website's PHP, is missing"
+out=$(REQUIRE=sodium cnf "$with_files" 'settle_php; check_server_files')
+expect "cnf: the checks name the extensions the deploy loads" "$out" 'OpsOne has installed but does not load: sodium\.$'
+rm -f "$HOME/cnf/php.ini" "$HOME/cnf/waf.conf"
+out=$(cnf "$no_files" 'settle_php; check_server_files')
+expect "cnf: a commit without the files passes" "$out" '^exit 0$'
+expect "cnf: a commit without the files asks nothing" "$(cat "$SUDO_LOG")" '^$'
+rm -rf "$HOME/cnf"
+out=$(cnf "$with_files" 'settle_php; check_server_files')
+expect "cnf: no ~/cnf stops" "$out" "The deploy writes ~/cnf/waf\.conf for [0-9a-f]{7} \(from deploy/modsecurity/waf\.conf\), and this website lacks ~/cnf or cannot write it: the deploy supports websites of OpsOne's Managed Server only"
+mkdir -p "$HOME/cnf"
+
+printf 'old rules\n' >"$HOME/cnf/waf.conf"
+printf 'old settings\n' >"$HOME/cnf/php.ini"
+out=$(WAF_FAIL=1 cnf "$with_files" 'apply_server_files')
+expect "apply: a firewall file the server refuses stops" "$out" '"sudo /usr/local/vzscripts/waf-apply" failed: ~/cnf/waf\.conf is as it was before\. Nothing else was changed\.'
+expect "apply: the refused firewall file is put back" "$(cat "$HOME/cnf/waf.conf")" '^old rules$'
+expect "apply: php.ini waits for the firewall" "$(cat "$HOME/cnf/php.ini")" '^old settings$'
+out=$(REQUIRE=sodium cnf "$with_files" 'apply_server_files; echo "changed=$DEPLOY_CHANGED"')
+expect "apply: both are written" "$out" '^~/cnf/php\.ini written from deploy/php/php\.ini with sodium\.$'
+expect "apply: a file no deploy wrote is kept" "$out" '^~/cnf/waf\.conf was not written by a deploy: kept as ~/\.deploy/cnf/waf\.conf\.[0-9]{8}T[0-9]{6}Z\.$'
+expect "apply: kept as it was" "$(cat "$HOME"/.deploy/cnf/php.ini.*)" '^old settings$'
+expect "apply: and applied" "$(cat "$SUDO_LOG")" "^sudo -n /usr/sbin/service php85-$(id -un) reload$"
+expect "apply: the deploy counts as a change" "$out" '^changed=1$'
+expect "apply: the firewall file is the commit's, with the mark" "$(head -n 1 "$HOME/cnf/waf.conf")" '^# Written by helga-agentur/drupal-deploy from deploy/modsecurity/waf\.conf'
+expect "apply: the firewall file has the rule" "$(cat "$HOME/cnf/waf.conf")" 'id:10001'
+expect_not "apply: nothing is left behind" "$(ls -A "$HOME/cnf" "$HOME/.deploy")" 'before|\.new$|\.next$|php-ini'
+out=$(REQUIRE=sodium cnf "$with_files" 'DEPLOY_CHANGED=0; apply_server_files; echo "changed=$DEPLOY_CHANGED"')
+expect "apply: waf-apply runs for an unchanged firewall file" "$(cat "$SUDO_LOG")" '^sudo -n /usr/local/vzscripts/waf-apply$'
+expect_not "apply: an unchanged php.ini is not reloaded" "$(cat "$SUDO_LOG")" 'reload'
+expect "apply: unchanged files are no change" "$out" '^changed=0$'
+expect_not "apply: files of a deploy are not kept again" "$out" 'kept as'
+out=$(REQUIRE=sodium WAF_BUSY=2 cnf "$with_files" 'apply_server_files')
+expect "apply: waf-apply runs again while another runs" "$out" '^exit 0$'
+expect "apply: three times" "$(grep -c 'waf-apply' "$SUDO_LOG")" '^3$'
+printf 'other settings\n' >"$HOME/cnf/php.ini"
+out=$(REQUIRE=sodium RELOAD_FAIL=1 cnf "$with_files" 'apply_server_files')
+expect "apply: a failed reload stops" "$out" 'reload" failed: ~/cnf/php\.ini is as it was before\. Nothing else was changed\.'
+expect "apply: and puts php.ini back" "$(cat "$HOME/cnf/php.ini")" '^other settings$'
+expect "apply: and reloads PHP with it" "$(grep -c 'reload$' "$SUDO_LOG")" '^2$'
+printf 'other rules\n' >"$HOME/cnf/waf.conf"
+out=$(REQUIRE=sodium RELOAD_FAIL=1 cnf "$with_files" 'apply_server_files')
+expect "apply: a failed reload names the firewall file that applies already" "$out" 'is as it was before, and ~/cnf/waf\.conf of [0-9a-f]{7} applies already\.'
+
+# The review's cases: a reload that no deploy saw, waf-apply busy to the
+# end, a ~/cnf/php.ini linked into a checkout, an extension loaded by hand,
+# two rules with one id, and a failed dump after the files applied.
+REQUIRE=sodium cnf "$with_files" 'apply_server_files' >/dev/null
+rm -f "$HOME/.deploy/php.ini.applied"
+out=$(REQUIRE=sodium cnf "$with_files" 'DEPLOY_CHANGED=0; apply_server_files; echo "changed=$DEPLOY_CHANGED"')
+expect "apply: php.ini as the commit has it, but no deploy saw it applied, reloads" "$(cat "$SUDO_LOG")" 'reload$'
+expect "apply: and says so" "$out" '^~/cnf/php\.ini is as the commit has it; no deploy saw it applied\.$'
+expect "apply: the reload alone is no change" "$out" '^changed=0$'
+printf 'other rules\n' >"$HOME/cnf/waf.conf"
+out=$(REQUIRE=sodium WAF_BUSY=6 cnf "$with_files" 'apply_server_files')
+expect "apply: waf-apply busy 6 times stops" "$out" '"sudo /usr/local/vzscripts/waf-apply" failed: ~/cnf/waf\.conf is as it was before\. Nothing else was changed\.'
+expect "apply: after 6 tries" "$(grep -c 'waf-apply' "$SUDO_LOG")" '^6$'
+expect "apply: and puts the firewall file back" "$(cat "$HOME/cnf/waf.conf")" '^other rules$'
+mkdir -p "$work/checkout/deploy/php"
+printf 'linked settings\n' >"$work/checkout/deploy/php/php.ini"
+rm -f "$HOME/cnf/php.ini"
+ln -s "$work/checkout/deploy/php/php.ini" "$HOME/cnf/php.ini"
+rm -rf "$HOME/.deploy/cnf"
+out=$(REQUIRE=sodium cnf "$with_files" 'apply_server_files')
+expect "apply: a linked ~/cnf/php.ini is replaced" "$out" '^exit 0$'
+expect "apply: by a file" "$([ -L "$HOME/cnf/php.ini" ] && echo link || head -n 1 "$HOME/cnf/php.ini")" '^; Written by helga-agentur/drupal-deploy'
+expect "apply: the link's file is kept as it was" "$(cat "$work/checkout/deploy/php/php.ini")" '^linked settings$'
+expect "apply: its content is kept" "$(cat "$HOME"/.deploy/cnf/php.ini.*)" '^linked settings$'
+expect_not "apply: no link is kept" "$(find "$HOME/.deploy/cnf" -type l)" '.'
+printf 'extension = redis.so\n' >"$HOME/cnf/php.ini"
+out=$(REQUIRE=sodium cnf "$with_files" 'settle_php')
+expect "php: an extension that a ~/cnf/php.ini of no deploy loads, and the deploy's would not, stops" "$out" 'PHP loads redis now, and would not with the ~/cnf/php\.ini that the deploy writes: require each in composer\.json \(such as "ext-redis": "\*"\)'
+out=$(REQUIRE="sodium redis" cnf "$with_files" 'settle_php; echo "extensions=$DEPLOY_PHP_EXTENSIONS"')
+expect "php: required in composer.lock, the deploy loads it" "$out" '^extensions=sodium redis$'
+printf '; Written by helga-agentur/drupal-deploy from deploy/php/php.ini and composer.lock: x\nextension = redis.so\n' >"$HOME/cnf/php.ini"
+out=$(REQUIRE=sodium cnf "$with_files" 'settle_php')
+expect "php: from a ~/cnf/php.ini of a deploy, the commit may drop an extension" "$out" '^exit 0$'
+printf 'SecRule A "@rx x" "id:10001,phase:1,deny"\nSecRule B "@rx y" \\\n    "id:10001,\\\n    phase:1,deny"\n#SecRule C "@rx z" "id:10002,phase:1,deny"\nSecRule D "@rx z" "id:10002,phase:1,deny,msg:\x27Invalid: 10002\x27"\nSecRule E "@rx z" "phase:1,deny, id:\x2710003\x27"\nSecRule F "@rx z" "id:10003,phase:1,deny"\n' >"$files/deploy/modsecurity/waf.conf"
+twice=$(in_files twice)
+out=$(cnf "$twice" 'settle_php; check_server_files')
+expect "waf: two rules with one id stop" "$out" 'Rules of deploy/modsecurity/waf\.conf share an id, which Apache.s test refuses: 10001 10003\.'
+expect_not "waf: a rule in a comment does not count" "$out" '10002'
+printf 'SecRule A "@rx x" "id:10001,phase:1,deny"\r\n\r\n   \n' >"$files/deploy/modsecurity/waf.conf"
+crlf=$(in_files crlf)
+out=$(cnf "$crlf" 'settle_php; check_server_files')
+expect "waf: a carriage return is named" "$out" 'ends with a carriage return: save the file with Unix line ends'
+expect "waf: a line of spaces is named" "$out" '^\(a line of spaces only\)$'
+out=$(cnf "$with_files" 'DEPLOY_CNF_APPLIED="~/cnf/waf.conf"; dump_failed 1 "The database dump failed."')
+expect "dump: a failed dump names the files that apply already" "$out" 'The database dump failed\. Only ~/cnf/waf\.conf of [0-9a-f]{7} applies already\.'
+
+# Drupal's status report protects a site folder and in it settings.php,
+# settings.local.php and services.yml; the deploy lifts that and sets it
+# again.
+sites="$HOME/web/web/sites"
+mkdir -p "$sites/default" "$sites/other"
+touch "$sites/default/settings.php" "$sites/default/settings.local.php" "$sites/default/services.yml" \
+  "$sites/default/default.services.yml" "$sites/other/settings.local.php"
+out=$(run 'DEPLOY_DOCROOT=web; site_permissions a-w; ls -ld "$HOME/web/web/sites/default" "$HOME"/web/web/sites/default/* "$HOME/web/web/sites/other/settings.local.php" | awk "{print \$1, \$NF}"')
+expect "protection: the site folder" "$out" "^dr-x.*/sites/default$"
+for file in settings.php settings.local.php services.yml; do
+  expect "protection: $file" "$out" "^-r--.*/sites/default/$file$"
+done
+expect "protection: core's default.services.yml stays writable" "$out" '^-rw-.*/default\.services\.yml$'
+expect "protection: a folder without settings.php is no site" "$out" '^-rw-.*/sites/other/settings\.local\.php$'
+out=$(run 'DEPLOY_DOCROOT=web; site_permissions u+w; ls -ld "$HOME/web/web/sites/default" "$HOME"/web/web/sites/default/* | awk "{print \$1, \$NF}"')
+expect "protection lifted: the site folder" "$out" "^drwx.*/sites/default$"
+expect "protection lifted: settings.local.php" "$out" "^-rw-.*/sites/default/settings\.local\.php$"
+chmod -R u+w "$HOME/web"
+rm -rf "$HOME/web"
+
+# The services files that Drupal reads in the environment (staging in
+# run()): project.services.yml and staging.services.yml, in settings/ or in
+# a site folder.
+services="$work/services"
+git init -q "$services"
+for file in settings/project.services.yml settings/staging.services.yml settings/production.services.yml \
+  settings/local.services.yml settings/sub/project.services.yml web/sites/default/staging.services.yml \
+  web/sites/default/more/staging.services.yml web/sites/staging.services.yml web/project.services.yml; do
+  mkdir -p "$services/$(dirname "$file")"
+  printf 'parameters: {}\n' >"$services/$file"
+done
+in_services() {
+  git -C "$services" add -A
+  git -C "$services" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q --allow-empty -m "$1"
+  git -C "$services" rev-parse HEAD
+}
+listed=$(in_services listed)
+out=$(sha=$listed run "cd '$services'; DEPLOY_DOCROOT=web; services_files")
+expect "services: the project's file" "$out" '^settings/project\.services\.yml$'
+expect "services: the environment's file" "$out" '^settings/staging\.services\.yml$'
+expect "services: the environment's file in a site folder" "$out" '^web/sites/default/staging\.services\.yml$'
+expect_not "services: no other environment's file" "$out" 'production|local|/more/|^web/sites/staging|^web/project|/sub/'
+out=$(sha=$listed run "cd '$services'; DEPLOY_DOCROOT=web; check_services_files")
+expect "services: without Symfony YAML in the checkout, not checked" "$out" 'The services files are not checked: the checkout has no Symfony YAML yet\.'
+expect "services: without Symfony YAML in the checkout, the deploy goes on" "$out" '^exit 0$'
+
+# The check with Symfony's YAML parser, where there is PHP and Composer
+# can fetch it.
+yaml="$work/yaml"
+mkdir -p "$yaml"
+if command -v php >/dev/null 2>&1 && command -v composer >/dev/null 2>&1 &&
+  COMPOSER_HOME="$work/composer-home" composer require --quiet --no-interaction --working-dir="$yaml" symfony/yaml >/dev/null 2>&1; then
+  mkdir -p "$services/vendor/symfony"
+  ln -s "$yaml/vendor/symfony/yaml" "$services/vendor/symfony/yaml"
+  printf '/vendor/\n' >"$services/.gitignore"
+  services_check() {
+    sha=$1 run "cd '$services'; DEPLOY_DOCROOT=web; check_services_files"
+  }
+  services_lock() {
+    printf '{"packages": [{"name": "drupal/core", "version": "%s"}]}\n' "$1" >"$services/composer.lock"
+  }
+  services_lock 11.4.6
+  printf 'parameters:\n  twig.config:\n    debug: false\n    auto_reload: null\n    cache: true\nservices:\n  example:\n    class: \\Drupal\\example\\Example\n' >"$services/settings/project.services.yml"
+  printf '# Nothing differs yet.\n' >"$services/settings/staging.services.yml"
+  printf 'parameters:\n  broken: [\n' >"$services/settings/production.services.yml"
+  out=$(services_check "$(in_services good)")
+  expect "services: good files parse" "$out" '^The services files parse: settings/project\.services\.yml settings/staging\.services\.yml web/sites/default/staging\.services\.yml\.$'
+  expect "services: another environment's file is not read" "$out" '^exit 0$'
+  printf 'parameters:\n  a: 1\nparameters:\n  b: 2\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services repeated)")
+  expect "services: a repeated key is named" "$out" '^settings/staging\.services\.yml: Duplicate key "parameters"'
+  expect "services: a repeated key stops" "$out" '^::error::A services file of [0-9a-f]{7} does not parse as Drupal reads it \(above\)'
+  printf 'twig.config:\n  debug: true\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services top)")
+  expect "services: a parameter without parameters stops" "$out" '^settings/staging\.services\.yml: Drupal takes only parameters and services at the top, not twig\.config\.$'
+  printf 'parameters: debug\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services scalar)")
+  expect "services: parameters that are no map stop" "$out" '^settings/staging\.services\.yml: parameters holds no map\.$'
+  printf 'parameters:\n\ttwig.config: {}\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services tab)")
+  expect "services: a tab stops" "$out" '^settings/staging\.services\.yml: .*'
+  expect "services: a tab stops the deploy" "$out" '^exit 1$'
+  printf 'debug\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services text)")
+  expect "services: text alone stops" "$out" '^settings/staging\.services\.yml: it holds no map of parameters and services\.$'
+  printf 'parameters:\n  mode: !php/const PHP_INT_MAX\n  other: !php/const \\Drupal\\example\\Example::MODE\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services constant)")
+  expect "services: before Drupal 11.5, a constant stops" "$out" '^settings/staging\.services\.yml: .*PARSE_CONSTANT'
+  services_lock 11.5.0
+  out=$(services_check "$(in_services constant-11.5)")
+  expect "services: from Drupal 11.5, a constant whose class is not here is left" "$out" '^settings/staging\.services\.yml: not checked from its constant on, whose class is not loaded here\.$'
+  expect "services: from Drupal 11.5, constants pass" "$out" '^exit 0$'
+  printf 'parameters:\n  object: !php/object O:8:"stdClass":0:{}\n' >"$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services object)")
+  expect "services: an object stops" "$out" '^exit 1$'
+  rm "$services/settings/staging.services.yml"
+  ln -s project.services.yml "$services/settings/staging.services.yml"
+  out=$(services_check "$(in_services link)")
+  expect "services: a link is left out" "$out" '^The services files parse: settings/project\.services\.yml web/sites/default/staging\.services\.yml\.$'
+  rm "$services/settings/staging.services.yml"
+  rm -rf "$services/vendor" "$services/.gitignore"
+else
+  echo "Skipped the services files' parse: no PHP, or Composer could not fetch symfony/yaml."
+fi
+# What keeps the check from running only warns: a parser that breaks.
+if command -v php >/dev/null 2>&1; then
+  mkdir -p "$services/vendor/symfony/yaml"
+  printf '%s\n' '<?php namespace Symfony\Component\Yaml; class Yaml { const PARSE_EXCEPTION_ON_INVALID_TYPE = 2; const PARSE_CUSTOM_TAGS = 512; const PARSE_CONSTANT = 256; }' >"$services/vendor/symfony/yaml/Yaml.php"
+  printf '%s\n' '<?php namespace Symfony\Component\Yaml; class Parser { public function parse($value, $flags) { return missing_function(); } }' >"$services/vendor/symfony/yaml/Parser.php"
+  out=$(sha=$listed run "cd '$services'; DEPLOY_DOCROOT=web; check_services_files")
+  expect "services: a broken parser is named" "$out" 'Error: Call to undefined function'
+  expect "services: a broken parser warns" "$out" '^::warning::The services files of ~/web could not be checked \(above\)\.$'
+  expect "services: a broken parser does not stop" "$out" '^exit 0$'
+  rm -rf "$services/vendor"
+else
+  echo "Skipped the services files' warning: no PHP."
+fi
 
 echo "$passed passed, $failed failed."
 [ "$failed" = 0 ]

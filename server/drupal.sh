@@ -1,7 +1,8 @@
 # Deploy of a Drupal website. Runs on the server as the website's user:
 # bin/deploy sends it after common.sh and the DEPLOY_* variables, and calls
-# main. Everything stays inside functions so that bash has read the whole
-# script before a command could read from the same input.
+# main. Everything but the assignment of constants stays inside functions so
+# that bash has read the whole script before a command could read from the
+# same input.
 #
 # bin/deploy runs it twice on each website. With DEPLOY_PHASE=check it
 # fetches the commit and runs the checks that need no change, on every
@@ -22,20 +23,17 @@ drush() {
   limit drush vendor/bin/drush "$@"
 }
 
-# Drupal write-protects each site folder (a folder of sites/ with a
-# settings.php) and its settings files. git and Composer write there during
-# a deploy, so the deploy lifts the protection for that time, like
-# "chmod u+w" before and "chmod a-w" after, and sets it again also when it
-# stops with an error. $1 is u+w or a-w.
+# Drupal's status report write-protects each site folder (a folder of
+# sites/ with a settings.php) and in it settings.php, settings.local.php and
+# services.yml. git and Composer (whose scaffold writes settings.php) write
+# there during a deploy, so the deploy lifts the protection for that time,
+# like "chmod u+w" before and "chmod a-w" after, and sets it again also when
+# it stops with an error. $1 is u+w or a-w.
 site_permissions() {
   local sites="$HOME/$DEPLOY_PATH/$DEPLOY_DOCROOT/sites" folder file
   for folder in "$sites"/*/; do
     folder=${folder%/}
-    # Also a folder whose settings.php the commit adds (the server's own was
-    # moved away): git has to write it.
-    [ -f "$folder/settings.php" ] || { [ "$1" = u+w ] &&
-      git -C "$HOME/$DEPLOY_PATH" cat-file -e "$DEPLOY_SHA:$DEPLOY_DOCROOT/sites/${folder##*/}/settings.php" 2>/dev/null; } ||
-      continue
+    [ -f "$folder/settings.php" ] || continue
     if [ "$1" = u+w ]; then
       chmod u+w "$folder"
     fi
@@ -120,17 +118,22 @@ before_changes() {
   echo "~/db-dumps/$name.gz, $(du -h "$dumps/$name.gz" | cut -f1)."
 }
 
-# Stops after a failed dump. Before the checkout, nothing was changed, and
-# $1 = 0 lifts the maintenance mode that this deploy set. $2 the message.
+# Stops after a failed dump. Before the checkout, nothing was changed but
+# the files of ~/cnf, and $1 = 0 lifts the maintenance mode that this deploy
+# set. $2 the message.
 dump_failed() {
+  local nothing="Nothing was changed"
   if [ "${DEPLOY_CHECKED_OUT:-0}" = 1 ]; then
     fail "$2 The checkout is at ${DEPLOY_SHA:0:7}, the database as it was."
   fi
+  if [ -n "${DEPLOY_CNF_APPLIED:-}" ]; then
+    nothing="Only $DEPLOY_CNF_APPLIED of ${DEPLOY_SHA:0:7} applies already"
+  fi
   if [ "$1" = 0 ]; then
     drush maint:set 0 || true
-    fail "$2 Nothing was changed: maintenance mode is off again."
+    fail "$2 $nothing: maintenance mode is off again."
   fi
-  fail "$2 Nothing was changed."
+  fail "$2 $nothing."
 }
 
 # Prints what is wrong with the gzipped dump $1, nothing when it is fine:
@@ -173,34 +176,14 @@ summary() {
   fi
 }
 
-# Before any change: whether this server's PHP and its extensions meet what
-# the commit's composer.json and the packages of its composer.lock require
-# (composer check-platform-reqs reads the lock file where it finds no
-# vendor/). A new PHP requirement shows here rather than in the middle of
-# composer install.
+# Before any change: whether this server's PHP and its extensions, with the
+# ~/cnf/php.ini that the deploy writes, meet what the commit's composer.json
+# and the packages of its composer.lock require (composer
+# check-platform-reqs reads the lock file where it finds no vendor/). A new
+# PHP requirement shows here rather than in the middle of composer install.
 check_platform() {
-  local tmp="$HOME/.deploy/platform"
-  local -a args=(check-platform-reqs --no-interaction --no-plugins)
-  if [ "$DEPLOY_COMPOSER_DEV" != 1 ]; then
-    args+=(--no-dev)
-  fi
-  rm -rf "$tmp"
-  mkdir -p "$tmp"
-  git show "$DEPLOY_SHA:composer.json" >"$tmp/composer.json"
-  # bin/deploy has refused a commit without composer.lock.
-  git show "$DEPLOY_SHA:composer.lock" >"$tmp/composer.lock"
-  local output code=0
-  output=$(cd "$tmp" && limit composer composer "${args[@]}" 2>&1) || code=$?
-  rm -rf "$tmp"
-  if [ "$code" != 0 ]; then
-    # The requirements that are met stay out: a list of 30 lines hides the
-    # one that matters.
-    grep -vE '[[:space:]]success([[:space:]]|$)|^No vendor dir present' <<<"$output" || true
-    fail "PHP on this server does not meet what $short requires (above): set the PHP version or add the extensions at the hoster first. Nothing was changed."
-  fi
-  local version
-  version=$(sed -n 's/^php[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' <<<"$output" | head -n 1)
-  echo "PHP${version:+ $version} and its extensions meet what composer.lock requires."
+  settle_php
+  echo "PHP${DEPLOY_PHP_VERSION:+ $DEPLOY_PHP_VERSION} and its extensions meet what composer.lock requires."
 }
 
 # The configuration that differs between the database and the export in
@@ -429,8 +412,7 @@ drupal_installed() {
 }
 
 # A new checkout in $1: an empty repository with both marks, moved into the
-# folder in one step. The folder may exist, for example with a
-# settings.local.php in it.
+# folder in one step. The folder may exist already.
 new_checkout() {
   local tmp="$HOME/.deploy/new-checkout"
   rm -rf "$tmp"
@@ -460,12 +442,525 @@ cron_command() {
   printf 'bash -lc %s cron %s %s' "$(sh_quote "$script")" "$(sh_quote "$HOME/$DEPLOY_PATH")" "$(sh_quote "$1")"
 }
 
-# Whether the file $1 is a web root's .htaccess that a deploy wrote: a line
-# of it is a mark that names the action (helga-agentur/deploy up to v0.2.0)
-# and the routing file (in conf/ up to v0.5.0, and in a rollback to a commit
-# from before deploy/).
+# The mark that starts the web root's .htaccess that a deploy writes.
+routing_mark="# Written by helga-agentur/drupal-deploy from deploy/apache-decoupled/routing.htaccess"
+
+# Whether the file $1 is a web root's .htaccess that a deploy wrote: its
+# first line is a mark of the deploy's, from whichever file of the project.
 routing_written() {
-  grep -qE '^# Written by helga-agentur/(drupal-)?deploy from (conf|deploy)/routing\.htaccess( |$)' "$1"
+  local first=""
+  IFS= read -r first <"$1" || [ -n "$first" ] || return 1
+  [[ $first == "# Written by helga-agentur/drupal-deploy from "*" with port "* ]]
+}
+
+# Drupal picks the settings of its environment by DRUPAL_ENVIRONMENT, which
+# the website's environment gives the web server's PHP and the login shell
+# that Drush and the cron jobs run in. Fails unless the shell exports it
+# (Drush and the cron jobs, its children, see only that), not empty, with the
+# name of the environment the deploy goes to.
+check_environment() {
+  local value=""
+  value=$(printenv DRUPAL_ENVIRONMENT) || true
+  if [ -z "$value" ]; then
+    fail "DRUPAL_ENVIRONMENT is missing in the login shell of $(id -un), which Drush and the cron jobs run in, and Drupal picks its settings by it: set it to $DEPLOY_ENVIRONMENT in the website's environment, where the web server's PHP and the login shell see it (on OpsOne: see the README's section on OpsOne). Nothing was changed."
+  elif [ "$value" != "$DEPLOY_ENVIRONMENT" ]; then
+    fail "DRUPAL_ENVIRONMENT is \"$value\" for $(id -un), but the deploy goes to $DEPLOY_ENVIRONMENT: is the website in the right environment of deploy.yml? Nothing was changed."
+  fi
+}
+
+# On OpsOne's Managed Server the deploy writes ~/cnf/waf.conf from
+# deploy/modsecurity/waf.conf and ~/cnf/php.ini from deploy/php/php.ini,
+# each with a first line that marks it as the deploy's. PHP reads every *.ini in ~/cnf
+# (PHP_INI_SCAN_DIR), the website's PHP after a reload; OpsOne's waf-apply
+# tests Apache's whole configuration with the firewall's rules before it
+# applies them.
+cnf_mark_php="; Written by helga-agentur/drupal-deploy from deploy/php/php.ini and composer.lock: the next deploy replaces it."
+cnf_mark_waf="# Written by helga-agentur/drupal-deploy from deploy/modsecurity/waf.conf: the next deploy replaces it."
+
+# The file of the commit that ~/cnf/$1 comes from: deploy/ has a folder for
+# each program.
+cnf_source() {
+  case $1 in
+    waf.conf) echo deploy/modsecurity/waf.conf ;;
+    php.ini) echo deploy/php/php.ini ;;
+  esac
+}
+
+# The command that applies ~/cnf/$1, as the website's user may run it
+# through sudo.
+apply_command() {
+  case $1 in
+    waf.conf) echo "/usr/local/vzscripts/waf-apply" ;;
+    php.ini) echo "/usr/sbin/service ${PHP_VERSION:-}-$(id -un) reload" ;;
+  esac
+}
+
+# Whether the first line of ~/cnf/$1 marks it as the deploy's.
+cnf_written() {
+  local first=""
+  [ -f "$HOME/cnf/$1" ] || return 1
+  IFS= read -r first <"$HOME/cnf/$1" || [ -n "$first" ] || return 1
+  [[ $first == [\;#]" Written by helga-agentur/drupal-deploy "* ]]
+}
+
+# Whether the website's PHP reads ~/cnf, as on OpsOne.
+php_reads_cnf() {
+  local scan=":${PHP_INI_SCAN_DIR:-}:"
+  [[ $scan == *":$HOME/cnf:"* || $scan == *":$HOME/cnf/:"* ]]
+}
+
+# Writes to $1 the ~/cnf/php.ini of the commit: the mark, deploy/php/php.ini,
+# and a line for each extension in $2.
+write_php_ini() {
+  local extension
+  {
+    echo "$cnf_mark_php"
+    git show "$DEPLOY_SHA:$(cnf_source php.ini)" 2>/dev/null || true
+    if [ -n "$2" ]; then
+      printf '\n; What composer.lock requires and OpsOne has installed but does not load:\n'
+      for extension in $2; do
+        echo "extension = $extension.so"
+      done
+    fi
+  } >"$1"
+}
+
+# Puts the php.ini $1 with ~/cnf's other *.ini files into ~/.deploy/php-ini
+# and sets DEPLOY_PHP_SCAN to PHP_INI_SCAN_DIR with that folder in place of
+# ~/cnf: for the PHP that the deploy leaves.
+next_scan_dir() {
+  local dir="$HOME/.deploy/php-ini" file scan from
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  for file in "$HOME"/cnf/*.ini; do
+    if [ -f "$file" ] && [ "${file##*/}" != php.ini ]; then
+      cp "$file" "$dir/"
+    fi
+  done
+  cp "$1" "$dir/php.ini"
+  scan=":$PHP_INI_SCAN_DIR:"
+  for from in ":$HOME/cnf/:" ":$HOME/cnf:"; do
+    scan=${scan//"$from"/":$dir:"}
+  done
+  scan=${scan#:}
+  DEPLOY_PHP_SCAN=${scan%:}
+}
+
+# Stops when PHP, with the PHP_INI_SCAN_DIR $1, says anything as it starts:
+# a line it cannot read or an extension it cannot load, which it leaves out
+# and goes on.
+php_starts() {
+  local said
+  said=$(PHP_INI_SCAN_DIR=$1 php -r '' 2>&1 | sed "s#$HOME/.deploy/php-ini/php.ini#~/cnf/php.ini#g" || true)
+  if [ -n "$said" ]; then
+    echo "$said"
+    fail "PHP does not start cleanly with what it would read after the deploy (above): the ~/cnf/php.ini that the deploy writes (its first line is the mark, deploy/php/php.ini follows), the other *.ini files of ~/cnf and the hoster's. Nothing was changed."
+  fi
+}
+
+# The modules that PHP loads, with the PHP_INI_SCAN_DIR $1 when given,
+# sorted.
+php_modules() {
+  if [ -n "$1" ]; then
+    PHP_INI_SCAN_DIR=$1 php -m 2>/dev/null | grep -v -e '^\[' -e '^$' | sort -u || true
+  else
+    php -m 2>/dev/null | grep -v -e '^\[' -e '^$' | sort -u || true
+  fi
+}
+
+# Runs composer check-platform-reqs for the commit's composer.lock, with the
+# PHP_INI_SCAN_DIR $1 when given; prints its output and returns its code.
+platform_reqs() {
+  local tmp="$HOME/.deploy/platform" code=0
+  local -a args=(check-platform-reqs --no-interaction --no-plugins)
+  if [ "$DEPLOY_COMPOSER_DEV" != 1 ]; then
+    args+=(--no-dev)
+  fi
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  git show "$DEPLOY_SHA:composer.json" >"$tmp/composer.json"
+  # bin/deploy has refused a commit without composer.lock.
+  git show "$DEPLOY_SHA:composer.lock" >"$tmp/composer.lock"
+  (
+    cd "$tmp"
+    if [ -n "$1" ]; then
+      export PHP_INI_SCAN_DIR=$1
+    fi
+    limit composer composer "${args[@]}" 2>&1
+  ) || code=$?
+  rm -rf "$tmp"
+  return "$code"
+}
+
+# The extensions that the composer check-platform-reqs output $1 names as
+# missing and that PHP (with the PHP_INI_SCAN_DIR $2) has in its folder of
+# extensions: OpsOne installs more than it loads.
+loadable_extensions() {
+  local dir extension
+  dir=$(PHP_INI_SCAN_DIR=$2 php -r 'echo ini_get("extension_dir");' 2>/dev/null) || return 0
+  for extension in $(awk '$1 ~ /^ext-/ && $NF == "missing" { print substr($1, 5) }' <<<"$1"); do
+    # Xdebug loads as a Zend extension, and has no place on a server.
+    if [ "$extension" != xdebug ] && [ -n "$dir" ] && [ -f "$dir/$extension.so" ]; then
+      echo "$extension"
+    fi
+  done
+}
+
+# Settles the ~/cnf/php.ini of the commit, at ~/.deploy/php.ini.next: the
+# extensions in it are what composer.lock requires and OpsOne has installed
+# but does not load (DEPLOY_PHP_EXTENSIONS). Stops when PHP does not start
+# cleanly with it or does not meet composer.lock (the PHP as it is, where it
+# does not read ~/cnf). DEPLOY_PHP_INI=1: the deploy writes ~/cnf/php.ini,
+# for deploy/php/php.ini, the extensions, or a ~/cnf/php.ini of a deploy.
+settle_php() {
+  local next="$HOME/.deploy/php.ini.next" scan="" output code=0 extension
+  DEPLOY_PHP_INI=0
+  DEPLOY_PHP_EXTENSIONS=""
+  if php_reads_cnf; then
+    write_php_ini "$next" ""
+    next_scan_dir "$next"
+    scan=$DEPLOY_PHP_SCAN
+    php_starts "$scan"
+  elif git cat-file -e "$DEPLOY_SHA:$(cnf_source php.ini)" 2>/dev/null; then
+    fail "$(cnf_source php.ini) goes to ~/cnf/php.ini, which PHP here does not read (PHP_INI_SCAN_DIR): the deploy supports websites of OpsOne's Managed Server only. Nothing was changed."
+  fi
+  output=$(platform_reqs "$scan") || code=$?
+  if [ "$code" != 0 ] && [ -n "$scan" ]; then
+    for extension in $(loadable_extensions "$output" "$scan"); do
+      DEPLOY_PHP_EXTENSIONS+="${DEPLOY_PHP_EXTENSIONS:+ }$extension"
+    done
+    if [ -n "$DEPLOY_PHP_EXTENSIONS" ]; then
+      write_php_ini "$next" "$DEPLOY_PHP_EXTENSIONS"
+      next_scan_dir "$next"
+      scan=$DEPLOY_PHP_SCAN
+      php_starts "$scan"
+      code=0
+      output=$(platform_reqs "$scan") || code=$?
+    fi
+  fi
+  if [ "$code" != 0 ]; then
+    rm -rf "$HOME/.deploy/php-ini"
+    # The requirements that are met stay out: a list of 30 lines hides the
+    # one that matters.
+    grep -vE '[[:space:]]success([[:space:]]|$)|^No vendor dir present' <<<"$output" || true
+    fail "PHP on this server does not meet what $short requires (above): set the PHP version or add the extensions at the hoster first. Nothing was changed."
+  fi
+  DEPLOY_PHP_VERSION=$(sed -n 's/^php[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p' <<<"$output" | head -n 1)
+  if [ -n "$scan" ] && { git cat-file -e "$DEPLOY_SHA:$(cnf_source php.ini)" 2>/dev/null || [ -n "$DEPLOY_PHP_EXTENSIONS" ] || cnf_written php.ini; }; then
+    DEPLOY_PHP_INI=1
+    # Taking over a ~/cnf/php.ini that no deploy wrote: an extension it
+    # loads by hand, which composer.lock does not require, would be gone.
+    if [ -e "$HOME/cnf/php.ini" ] && ! cnf_written php.ini; then
+      local lost
+      lost=$(comm -23 <(php_modules "") <(php_modules "$scan") | paste -sd ' ' -)
+      if [ -n "$lost" ]; then
+        rm -rf "$HOME/.deploy/php-ini"
+        fail "PHP loads $lost now, and would not with the ~/cnf/php.ini that the deploy writes: require each in composer.json (such as \"ext-${lost%% *}\": \"*\"), and the deploy loads it. Nothing was changed."
+      fi
+    fi
+  fi
+  rm -rf "$HOME/.deploy/php-ini"
+}
+
+# The files of ~/cnf that the deploy writes for the commit, in the order it
+# applies them: the firewall's first, which waf-apply can refuse. After
+# settle_php.
+cnf_files() {
+  if git cat-file -e "$DEPLOY_SHA:$(cnf_source waf.conf)" 2>/dev/null; then
+    echo waf.conf
+  fi
+  if [ "$DEPLOY_PHP_INI" = 1 ]; then
+    echo php.ini
+  fi
+}
+
+# Where ~/cnf/$1 of the commit comes from, for the messages.
+cnf_origin() {
+  local from="" source
+  source=$(cnf_source "$1")
+  if git cat-file -e "$DEPLOY_SHA:$source" 2>/dev/null; then
+    from="from $source"
+  fi
+  if [ "$1" = php.ini ] && [ -n "$DEPLOY_PHP_EXTENSIONS" ]; then
+    from+="${from:+ }with $DEPLOY_PHP_EXTENSIONS"
+  fi
+  echo "${from:-with the mark alone: the commit has no $source}"
+}
+
+# Writes to $2 the ~/cnf/$1 of the commit.
+cnf_content() {
+  case $1 in
+    waf.conf) { echo "$cnf_mark_waf" && git show "$DEPLOY_SHA:$(cnf_source waf.conf)"; } >"$2" ;;
+    php.ini) cp "$HOME/.deploy/php.ini.next" "$2" ;;
+  esac
+}
+
+# The lines of the firewall's file $1 that waf-apply refuses, as it reads
+# them: a line that ends with \ goes on in the next; it takes empty lines,
+# comments and lines with ModSecurity's rule directives (no Include, no
+# <IfModule>).
+waf_refused() {
+  local content line
+  content=$(cat "$1")
+  while IFS= read -r line; do
+    case $line in
+      "" | "#"*) ;;
+      *SecRule* | *SecArgumentsLimit* | *SecRequestBodyLimit* | *SecAction* | *SecRequestBodyAccess* | *SecAuditEngine*) ;;
+      *$'\r')
+        echo "$line (ends with a carriage return: save the file with Unix line ends)" ;;
+      *[![:space:]]*) echo "$line" ;;
+      *) echo "(a line of spaces only)" ;;
+    esac
+  done <<<"${content//\\$'\n'/ }"
+}
+
+# The ids that two rules of the firewall's file $1 share; Apache's test
+# refuses them.
+waf_duplicate_ids() {
+  local content line
+  content=$(cat "$1")
+  while IFS= read -r line; do
+    case $line in
+      "#"*) ;;
+      *) grep -oE "(^|[\"', ])id:[[:space:]]*'?[0-9]+" <<<"$line" | grep -oE '[0-9]+$' || true ;;
+    esac
+  done <<<"${content//\\$'\n'/ }" | sort | uniq -d | paste -sd ' ' -
+}
+
+# Checks before any change that the files of ~/cnf that the commit brings
+# can go there and be applied. After settle_php.
+check_server_files() {
+  local name refused duplicates
+  for name in $(cnf_files); do
+    if [ ! -d "$HOME/cnf" ] || [ ! -w "$HOME/cnf" ]; then
+      fail "The deploy writes ~/cnf/$name for $short ($(cnf_origin "$name")), and this website lacks ~/cnf or cannot write it: the deploy supports websites of OpsOne's Managed Server only. Nothing was changed."
+    fi
+    if [ "$name" = waf.conf ]; then
+      cnf_content waf.conf "$HOME/.deploy/waf.conf.next"
+      refused=$(waf_refused "$HOME/.deploy/waf.conf.next")
+      duplicates=$(waf_duplicate_ids "$HOME/.deploy/waf.conf.next")
+      rm -f "$HOME/.deploy/waf.conf.next"
+      if [ -n "$refused" ]; then
+        echo "$refused"
+        fail "waf-apply takes no such lines (above) from $(cnf_source waf.conf): only comments and ModSecurity's rule directives (SecRule, SecAction, SecRuleRemoveById and a few more). Nothing was changed."
+      fi
+      if [ -n "$duplicates" ]; then
+        fail "Rules of $(cnf_source waf.conf) share an id, which Apache's test refuses: $duplicates. Nothing was changed."
+      fi
+    fi
+    if [ "$name" = php.ini ] && [ -z "${PHP_VERSION:-}" ]; then
+      fail "PHP_VERSION, by which OpsOne names the website's PHP, is missing in the login shell: the deploy needs it to reload PHP after ~/cnf/php.ini. Nothing was changed."
+    fi
+    # shellcheck disable=SC2046  # the command's words
+    sudo -n -l $(apply_command "$name") >/dev/null 2>&1 ||
+      fail "The website's user may not run \"sudo $(apply_command "$name")\", which applies ~/cnf/$name on OpsOne. Nothing was changed."
+  done
+  if [ -n "$DEPLOY_PHP_EXTENSIONS" ]; then
+    echo "~/cnf/php.ini loads what composer.lock requires and OpsOne has installed but does not load: $DEPLOY_PHP_EXTENSIONS."
+  fi
+}
+
+# The services files of the commit that Drupal reads in this environment
+# (see the README): project.services.yml and <environment>.services.yml, in
+# settings/ or beside a tracked settings.php in a site folder. A link is
+# left out: git keeps its target's name, not the file.
+services_files() {
+  git -c core.quotePath=false ls-tree -r "$DEPLOY_SHA" -- settings/ "$DEPLOY_DOCROOT/sites/" 2>/dev/null |
+    awk -F'\t' -v docroot="$DEPLOY_DOCROOT/sites/" -v env="$DEPLOY_ENVIRONMENT.services.yml" '
+      index($1, "120000 ") == 1 { next }
+      { path = $2; name = path; sub(/.*\//, "", name); dir = substr(path, 1, length(path) - length(name) - 1) }
+      name != "project.services.yml" && name != env { next }
+      dir == "settings" || (index(dir, docroot) == 1 && index(substr(dir, length(docroot) + 1), "/") == 0) { print path }'
+}
+
+# Fails before any change when a services file of this environment would
+# stop Drupal right after the checkout: YAML that does not parse (a repeated
+# key too), or a file that is no map of parameters and services. Parsed
+# with the Symfony YAML of the code that runs here and the flags of the
+# commit's Drupal core (constants from 11.5 on); a constant whose class is
+# not loaded here is not checked. A checkout without Symfony YAML (a new
+# one) is not checked, and what keeps the check from running only warns.
+check_services_files() {
+  local files tmp="$HOME/.deploy/services" file code=0 said
+  files=$(services_files)
+  [ -n "$files" ] || return 0
+  if [ ! -f vendor/symfony/yaml/Parser.php ]; then
+    echo "The services files are not checked: the checkout has no Symfony YAML yet."
+    return 0
+  fi
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  git show "$DEPLOY_SHA:composer.lock" >"$tmp/composer.lock" 2>/dev/null || true
+  while IFS= read -r file; do
+    mkdir -p "$tmp/$(dirname "$file")"
+    git show "$DEPLOY_SHA:$file" >"$tmp/$file"
+  done <<<"$files"
+  # shellcheck disable=SC2016,SC2086  # PHP's variables; one name per line
+  said=$(php -d display_errors=stderr -r '
+    spl_autoload_register(function ($class) {
+      foreach (["Symfony\\Component\\Yaml\\" => "vendor/symfony/yaml/", "Symfony\\Polyfill\\Ctype\\" => "vendor/symfony/polyfill-ctype/"] as $prefix => $folder) {
+        if (strncmp($class, $prefix, strlen($prefix)) === 0) {
+          require $folder . str_replace("\\", "/", substr($class, strlen($prefix))) . ".php";
+        }
+      }
+    });
+    if (!function_exists("ctype_digit") && is_file("vendor/symfony/polyfill-ctype/bootstrap.php")) {
+      require "vendor/symfony/polyfill-ctype/bootstrap.php";
+    }
+    if (!function_exists("trigger_deprecation")) {
+      function trigger_deprecation(...$arguments) {}
+    }
+    $flags = Symfony\Component\Yaml\Yaml::PARSE_EXCEPTION_ON_INVALID_TYPE | Symfony\Component\Yaml\Yaml::PARSE_CUSTOM_TAGS;
+    $lock = json_decode((string) @file_get_contents($argv[1] . "/composer.lock"), true);
+    foreach ($lock["packages"] ?? [] as $package) {
+      if (($package["name"] ?? "") === "drupal/core" && version_compare(ltrim($package["version"] ?? "", "v"), "11.5.0-dev", ">=")) {
+        $flags |= Symfony\Component\Yaml\Yaml::PARSE_CONSTANT;
+      }
+    }
+    $failed = $broken = false;
+    foreach (array_slice($argv, 2) as $name) {
+      try {
+        $content = (new Symfony\Component\Yaml\Parser())->parse(file_get_contents($argv[1] . "/" . $name), $flags);
+        if ($content === null) {
+          continue;
+        }
+        if (!is_array($content)) {
+          throw new UnexpectedValueException("it holds no map of parameters and services.");
+        }
+        $other = array_diff(array_keys($content), ["parameters", "services"]);
+        if ($other) {
+          throw new UnexpectedValueException("Drupal takes only parameters and services at the top, not " . implode(", ", $other) . ".");
+        }
+        foreach (["parameters", "services"] as $key) {
+          if (isset($content[$key]) && !is_array($content[$key])) {
+            throw new UnexpectedValueException("$key holds no map.");
+          }
+        }
+      }
+      catch (Symfony\Component\Yaml\Exception\ParseException $e) {
+        if (preg_match("/^The constant \".*\" is not defined/", $e->getMessage())) {
+          echo $name, ": not checked from its constant on, whose class is not loaded here.\n";
+          continue;
+        }
+        echo $name, ": ", $e->getMessage(), "\n";
+        $failed = true;
+      }
+      catch (UnexpectedValueException $e) {
+        echo $name, ": ", $e->getMessage(), "\n";
+        $failed = true;
+      }
+      catch (Throwable $e) {
+        echo $name, ": ", get_class($e), ": ", $e->getMessage(), "\n";
+        $broken = true;
+      }
+    }
+    exit($failed ? 3 : ($broken ? 4 : 0));' -- "$tmp" $files 2>&1) || code=$?
+  rm -rf "$tmp"
+  case $code in
+    0)
+      if [ -n "$said" ]; then
+        printf '%s\n' "$said"
+      fi
+      echo "The services files parse: $(paste -sd ' ' - <<<"$files")." ;;
+    3)
+      printf '%s\n' "$said"
+      fail "A services file of $short does not parse as Drupal reads it (above), and Drupal would not start after the checkout. Nothing was changed." ;;
+    *)
+      printf '%s\n' "$said"
+      echo "::warning::The services files of ~/$DEPLOY_PATH could not be checked (above)." ;;
+  esac
+}
+
+# Runs the command that applies ~/cnf/$1; again, up to 6 times, while
+# another runs on the server ("Another configtest is already running.").
+apply_cnf() {
+  local said code tries=1
+  while :; do
+    code=0
+    # shellcheck disable=SC2046  # the command's words
+    said=$(sudo -n $(apply_command "$1") 2>&1) || code=$?
+    if [ -n "$said" ]; then
+      echo "$said"
+    fi
+    if [ "$code" = 0 ] || [ "$tries" -ge 6 ] || ! grep -q 'Another configtest is already running' <<<"$said"; then
+      return "$code"
+    fi
+    echo "Another apply runs on the server: again in 10 seconds."
+    sleep 10
+    tries=$((tries + 1))
+  done
+}
+
+# Writes the files of ~/cnf that the commit brings and applies each:
+# waf.conf always, as waf-apply applies nothing when its rules already run;
+# php.ini when it changed, or no deploy saw it applied (a copy of it after
+# each reload: a deploy cut off between the two). A file that does not apply
+# is put back. A file there that no deploy wrote is kept in ~/.deploy/cnf,
+# named with the time. Before any other change.
+apply_server_files() {
+  local name target before="$HOME/.deploy/cnf-before" reloaded="$HOME/.deploy/php.ini.applied" kept written
+  local applied="" stepped=0
+  DEPLOY_CNF_APPLIED=""
+  settle_php
+  for name in $(cnf_files); do
+    if [ "$stepped" = 0 ]; then
+      step "Files for the server"
+      stepped=1
+    fi
+    target="$HOME/cnf/$name"
+    written=0
+    rm -f "$target.new" "$before"
+    cnf_content "$name" "$target.new"
+    if [ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$target.new" "$target"; then
+      rm -f "$target.new"
+      if [ "$name" = php.ini ] && cmp -s "$target" "$reloaded"; then
+        echo "~/cnf/$name is as the commit has it."
+        continue
+      fi
+      echo "~/cnf/$name is as the commit has it$([ "$name" = php.ini ] && echo "; no deploy saw it applied")."
+    else
+      if [ -e "$target" ] || [ -L "$target" ]; then
+        chmod --reference="$target" "$target.new" 2>/dev/null || true
+        # The content, also of a link.
+        if [ -e "$target" ] && ! cnf_written "$name"; then
+          mkdir -p "$HOME/.deploy/cnf"
+          kept="$HOME/.deploy/cnf/$name.$(date -u +%Y%m%dT%H%M%SZ)"
+          rm -f "$kept"
+          cat "$target" >"$kept"
+          echo "~/cnf/$name was not written by a deploy: kept as ~/.deploy/cnf/${kept##*/}."
+        fi
+        cp -P "$target" "$before"
+      fi
+      mv -f "$target.new" "$target"
+      written=1
+      DEPLOY_CHANGED=1
+      echo "~/cnf/$name written $(cnf_origin "$name")."
+    fi
+    if ! apply_cnf "$name"; then
+      if [ "$written" = 1 ]; then
+        if [ -e "$before" ] || [ -L "$before" ]; then
+          mv -f "$before" "$target"
+        else
+          rm -f "$target"
+        fi
+        # PHP back to the file it had.
+        if [ "$name" = php.ini ]; then
+          apply_cnf "$name" >/dev/null 2>&1 || true
+        fi
+      fi
+      fail "\"sudo $(apply_command "$name")\" failed: ~/cnf/$name is as it was before${applied:+, and $applied of $short applies already}. Nothing else was changed."
+    fi
+    rm -f "$before"
+    if [ "$name" = php.ini ]; then
+      rm -f "$reloaded"
+      cp "$target" "$reloaded"
+    fi
+    if [ "$written" = 1 ]; then
+      applied+="${applied:+ and }~/cnf/$name"
+      DEPLOY_CNF_APPLIED=$applied
+    fi
+  done
+  rm -f "$HOME/.deploy/php.ini.next"
 }
 
 # Prints this user's crontab; nothing when there is none. Fails when it
@@ -481,51 +976,36 @@ read_crontab() {
   rm -f "$errors"
 }
 
-# Prints the first lines of the web root's .htaccess for the port of the app
-# (DEPLOY_APP_PORT): the mark, and outside a rollback to a commit with conf/
-# also v0.5.0's, which v0.3.0 to v0.5.0 look for on any line: a rollback to
-# one of their tags accepts the file then.
-routing_head() {
-  local files_dir=${DEPLOY_FILES:-deploy}
-  echo "# Written by helga-agentur/drupal-deploy from $files_dir/routing.htaccess with port $DEPLOY_APP_PORT; changes are overwritten."
-  if [ "$files_dir" != conf ]; then
-    echo "# For v0.3.0 to v0.5.0: # Written by helga-agentur/drupal-deploy from conf/routing.htaccess"
-  fi
-}
-
-# Reads this user's crontab for the jobs of deploy/crontab (DEPLOY_CRON,
-# read by bin/deploy; in conf/ in a commit from before v0.6.0). Sets $cron_current to the crontab, $cron_kept to it
+# Reads this user's crontab for the jobs of deploy/cron/crontab (DEPLOY_CRON,
+# read by bin/deploy). Sets $cron_current to the crontab, $cron_kept to it
 # without the lines between this checkout's marks, and $cron_work to 1 when
 # there is something to write: jobs, or marked lines to remove. A project
 # that never had jobs leaves the crontab untouched. Fails, with $1 at the
-# end of the message, when the jobs cannot be written. The marks of v0.2.0
-# name the action helga-agentur/deploy: they count as well.
+# end of the message, when the jobs cannot be written.
 cron_read() {
   local begin="# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH,"
   local end="# END helga-agentur/drupal-deploy: ~/$DEPLOY_PATH"
-  local old_begin="# BEGIN helga-agentur/deploy: ~/$DEPLOY_PATH,"
-  local old_end="# END helga-agentur/deploy: ~/$DEPLOY_PATH"
   cron_current="" cron_kept="" cron_work=0
   if [ -n "$DEPLOY_CRON" ]; then
-    command -v crontab >/dev/null 2>&1 || fail "${DEPLOY_FILES:-deploy}/crontab has jobs, but this server has no crontab command. $1"
+    command -v crontab >/dev/null 2>&1 || fail "deploy/cron/crontab has jobs, but this server has no crontab command. $1"
     cron_current=$(read_crontab) || fail "The crontab could not be read. $1"
   else
     command -v crontab >/dev/null 2>&1 || return 0
     cron_current=$(read_crontab 2>/dev/null) || return 0
   fi
   # A start mark without its end would take the lines after it along.
-  cron_kept=$(awk -v begin="$begin" -v end="$end" -v old_begin="$old_begin" -v old_end="$old_end" '
-    index($0, begin) == 1 || index($0, old_begin) == 1 { if (inside) { exit 2 } inside = 1; next }
-    inside && ($0 == end || $0 == old_end) { inside = 0; next }
+  cron_kept=$(awk -v begin="$begin" -v end="$end" '
+    index($0, begin) == 1 { if (inside) { exit 2 } inside = 1; next }
+    inside && $0 == end { inside = 0; next }
     !inside { print }
     END { if (inside) { exit 2 } }' <<<"$cron_current") ||
-    fail "The crontab has a start mark of ~/$DEPLOY_PATH (\"# BEGIN helga-agentur/…: ~/$DEPLOY_PATH, …\") without its end (\"# END helga-agentur/…: ~/$DEPLOY_PATH\"): put it in order with crontab -e. $1"
+    fail "The crontab has a start mark of ~/$DEPLOY_PATH (\"$begin …\") without its end (\"$end\"): put it in order with crontab -e. $1"
   if [ -n "$DEPLOY_CRON" ] || [ "$cron_kept" != "$cron_current" ]; then
     cron_work=1
   fi
 }
 
-# Writes the jobs of deploy/crontab into this user's crontab, between two
+# Writes the jobs of deploy/cron/crontab into this user's crontab, between two
 # marks of this checkout. The rest of the crontab stays as it is, such as a
 # SHELL line of the hoster and the jobs of another checkout. Without jobs,
 # the marked lines go.
@@ -537,7 +1017,7 @@ cron_jobs() {
   step "Cron jobs"
   new=$cron_kept
   if [ -n "$DEPLOY_CRON" ]; then
-    new+="${new:+$'\n'}# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH, from ${DEPLOY_FILES:-deploy}/crontab; each deploy overwrites these lines."$'\n'
+    new+="${new:+$'\n'}# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH, from deploy/cron/crontab; each deploy overwrites these lines."$'\n'
     while IFS=$'\t' read -r schedule command; do
       [ -n "$schedule" ] || continue
       new+="$schedule $(cron_command "$command")"$'\n'
@@ -545,7 +1025,7 @@ cron_jobs() {
     done <<<"$DEPLOY_CRON"
     new+="# END helga-agentur/drupal-deploy: ~/$DEPLOY_PATH"
   else
-    echo "${DEPLOY_FILES:-deploy}/crontab has no jobs any more: its lines leave the crontab."
+    echo "deploy/cron/crontab has no jobs any more: its lines leave the crontab."
   fi
   if [ "$new" = "$cron_current" ]; then
     echo "The crontab holds these jobs already."
@@ -558,8 +1038,8 @@ cron_jobs() {
 }
 
 # Stops when files that git does not know are where the commit puts its own:
-# untracked and ignored ones (such as a settings.php that the former deploy
-# scripts wrote), or a file or link where the commit needs a folder. git
+# untracked and ignored ones (such as a file put there by hand), or a file
+# or link where the commit needs a folder. git
 # would replace them without asking. Compared with the index, so what an
 # unfinished checkout wrote does not count. $1 = 1: the checkout is forced,
 # so a file that holds the commit's content already may stay.
@@ -638,7 +1118,7 @@ files_in_way() {
   rm -f "$list"
   if [ -n "$in_way" ]; then
     printf '%s' "$in_way" | head -n 20 || true
-    fail "Files that git does not track are where $short puts its own: move them away (secrets belong in settings.local.php). This deploy changed nothing."
+    fail "Files that git does not track are where $short puts its own: move them away (secrets belong in the website's environment variables). This deploy changed nothing."
   fi
 }
 
@@ -650,15 +1130,14 @@ main() {
   local dir="$HOME/$DEPLOY_PATH"
   local docroot=$DEPLOY_DOCROOT
   local short=${DEPLOY_SHA:0:7}
-  local installed=0 unfinished=0 adds_settings=0 restored=0
-  # The files for the servers: deploy/, or conf/ in a commit from before it.
-  local files_dir=${DEPLOY_FILES:-deploy}
+  local installed=0 unfinished=0 restored=0
   # For the checks after the deploy (drupal_baseline).
   local status_before="" status_known=0 log_mark=""
 
   cd "$HOME"
   lock
   DEPLOY_STARTED=$(utc_now)
+  check_environment
 
   step "Fetch $DEPLOY_REF ($short)"
   if [ ! -d "$dir/.git" ]; then
@@ -694,11 +1173,6 @@ main() {
     echo "The last deploy did not finish: its checkout is forced."
   fi
   files_in_way "$unfinished"
-  # A site that gets its tracked settings.php now cannot reach its database
-  # before the checkout: the old one was moved away.
-  if git diff --cached -z --name-only --no-renames --diff-filter=D "$DEPLOY_SHA" -- "$docroot/sites/*/settings.php" | grep -qz .; then
-    adds_settings=1
-  fi
 
   # A web root that leads into the checkout (a link from the time before the
   # project was decoupled) would get the routing in Drupal's own folder.
@@ -713,7 +1187,7 @@ main() {
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/.htaccess" ] &&
     ! routing_written "$HOME/$DEPLOY_WEBROOT/.htaccess"; then
-    fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a deploy: move it away (a password or other rules belong into $files_dir/routing.htaccess or the hoster's settings). Nothing was changed."
+    fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a deploy: move it away (a password or other rules belong into deploy/apache-decoupled/routing.htaccess or the hoster's settings). Nothing was changed."
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/cms" ] && [ ! -L "$HOME/$DEPLOY_WEBROOT/cms" ]; then
     fail "~/$DEPLOY_WEBROOT/cms exists and is not a link: move it away. Nothing was changed."
@@ -730,7 +1204,7 @@ main() {
     if [ "$DEPLOY_PHASE" = deploy ]; then
       rm -f .git/deploy-new
     fi
-  elif [ "$unfinished" = 0 ] && [ ! -f .git/deploy-new ] && [ "$adds_settings" = 0 ]; then
+  elif [ "$unfinished" = 0 ] && [ ! -f .git/deploy-new ]; then
     # A deploy saw Drupal installed. When the database answers, or Drush
     # itself does not run (a new PHP version, a broken vendor/), the code
     # is broken and this commit may hold the fix: it goes on, and its dump
@@ -749,6 +1223,7 @@ main() {
     step "Checks before any change"
     show_revision
     check_platform
+    check_services_files
     if [ -n "$DEPLOY_THEME" ]; then
       check_node "$DEPLOY_THEME"
     fi
@@ -767,6 +1242,7 @@ main() {
     if [ "$DEPLOY_RESTORE_DUMP" = 1 ]; then
       find_restore_dump
     fi
+    check_server_files
     echo "::endgroup::"
     echo "~/$DEPLOY_PATH is ready for $DEPLOY_REF ($short)."
     return 0
@@ -777,6 +1253,11 @@ main() {
   fi
   if [ "$installed" = 1 ]; then
     drupal_baseline
+  fi
+  # The first change: a file the server refuses stops the deploy before the
+  # site changes.
+  apply_server_files
+  if [ "$installed" = 1 ]; then
     before_changes
   fi
 
@@ -834,7 +1315,7 @@ main() {
       fi
     elif [ -f .git/deploy-new ]; then
       # The checkout is complete. Each stop of a new checkout leaves the site
-      # folder writable for the settings and the installer.
+      # folder writable for the installer.
       rm -f .git/deploy-unfinished
       DEPLOY_UNPROTECTED=0
       # Installing over a database that holds a site would drop its tables:
@@ -849,13 +1330,13 @@ main() {
         fi
         tables=$(database_tables)
         if [ "$tables" != 0 ]; then
-          fail "The database holds ${tables:-an unknown number of} tables, but no Drupal site that starts here. Install only into an empty database (drush site:install drops every table in it): check the database in settings.local.php."
+          fail "The database holds ${tables:-an unknown number of} tables, but no Drupal site that starts here. Install only into an empty database (drush site:install drops every table in it): check the database that settings.php reads (on OpsOne the website's DB_* variables)."
         fi
       fi
       if [ "$tables" = 0 ]; then
         fail "Drupal is not installed in this environment yet, and its database is empty. Install it once (see the README of helga-agentur/drupal-deploy), then run the deploy again."
       fi
-      fail "Drush reaches no database here. A new site: put the database into settings.local.php and run the deploy again; it tells whether the database is empty and Drupal can be installed (see the README of helga-agentur/drupal-deploy). An installed one: check its database."
+      fail "Drush reaches no database here. A new site: give settings.php its database (on OpsOne the website's DB_* variables) and run the deploy again; it tells whether the database is empty and Drupal can be installed (see the README of helga-agentur/drupal-deploy). An installed one: check its database."
     else
       fail "Drupal does not start or cannot reach its database after composer install; run drush status on the server."
     fi
@@ -893,16 +1374,16 @@ main() {
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ]; then
     step "Routing to the app"
-    [ -f "$files_dir/routing.htaccess" ] || fail "$files_dir/routing.htaccess is missing."
+    [ -f deploy/apache-decoupled/routing.htaccess ] || fail "deploy/apache-decoupled/routing.htaccess is missing."
     [ -n "$DEPLOY_APP_PORT" ] || fail "deploy.yml names no port of the app."
     local webroot="$HOME/$DEPLOY_WEBROOT"
     mkdir -p "$webroot"
     {
-      routing_head
-      sed "s#127\.0\.0\.1:3000#127.0.0.1:$DEPLOY_APP_PORT#g" "$files_dir/routing.htaccess"
+      echo "$routing_mark with port $DEPLOY_APP_PORT; changes are overwritten."
+      sed "s#127\.0\.0\.1:3000#127.0.0.1:$DEPLOY_APP_PORT#g" deploy/apache-decoupled/routing.htaccess
     } >"$webroot/.htaccess.new"
     grep -q "127\.0\.0\.1:$DEPLOY_APP_PORT" "$webroot/.htaccess.new" ||
-      fail "$files_dir/routing.htaccess has no proxy to 127.0.0.1:3000 whose port could be set."
+      fail "deploy/apache-decoupled/routing.htaccess has no proxy to 127.0.0.1:3000 whose port could be set."
     mv -f "$webroot/.htaccess.new" "$webroot/.htaccess"
     ln -sfn "$dir/$docroot" "$webroot/cms"
     echo "~/$DEPLOY_WEBROOT/.htaccess sends everything outside /cms to port $DEPLOY_APP_PORT."

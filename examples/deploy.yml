@@ -5,7 +5,7 @@ slack:
   channel: C0123456789        # channel ID; the bot has to be a member
   notify: [integration, production]
 
-theme: web/themes/custom/example  # npm ci, then npm run live
+theme: web/themes/custom/example  # npm ci, then npm run build
 commands:                          # run in the checkout after the deploy
   - drush theme:dev off
 
@@ -14,11 +14,11 @@ known_hosts:
   - server.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
 
 environments:
-  stage:
+  staging:
     maintenance: true
     drupal:
-      - { host: server.example.com, user: example-one-stage, path: web, url: "https://stage.one.example.com" }
-      - { host: server.example.com, user: example-two-stage, path: web, url: "https://stage.two.example.com" }
+      - { host: server.example.com, user: example-one-staging, path: web, url: "https://staging.one.example.com" }
+      - { host: server.example.com, user: example-two-staging, path: web, url: "https://staging.two.example.com" }
   integration:
     maintenance: true
     drupal:
@@ -26,5 +26,5 @@ environments:
       - { host: server.example.com, user: example-two-integration, path: web }
   production:
     drupal:
-      - { host: server.example.com, user: example-one-live, path: web, url: "https://www.one.example.com" }
-      - { host: server.example.com, user: example-two-live, path: web, url: "https://www.two.example.com" }
+      - { host: server.example.com, user: example-one-production, path: web, url: "https://www.one.example.com" }
+      - { host: server.example.com, user: example-two-production, path: web, url: "https://www.two.example.com" }

@@ -183,16 +183,10 @@ fetch_commit() {
   git --git-dir="$1/repository.git" gc --auto --quiet 9>&- || true
 }
 
-# The commit that the release $2 of the app folder $1 was built from: from
-# its .deploy-revision, else (a release of an earlier version) from the
-# short commit in its name. Nothing when that cannot be told.
+# The commit that the release $2 of the app folder $1 was built from, from
+# its .deploy-revision. Nothing when that cannot be told.
 release_commit() {
-  local commit
-  commit=$(sed -n 's/^commit=//p' "$2/.deploy-revision" 2>/dev/null | head -n 1 || true)
-  if [ -z "$commit" ]; then
-    commit=$(git --git-dir="$1/repository.git" rev-parse --verify -q "${2##*-}^{commit}" 2>/dev/null || true)
-  fi
-  echo "$commit"
+  sed -n 's/^commit=//p' "$2/.deploy-revision" 2>/dev/null | head -n 1 || true
 }
 
 # The newest release of the app folder $1 that was built from the commit $2

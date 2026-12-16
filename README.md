@@ -10,8 +10,9 @@ workflows that each project carried.
 The action runs on GitHub Actions in the project's checkout. It reads the
 project's `deploy.yml` and checks every setting, the tag rule and the files
 the deploy needs from the project (the app folder, the routing file, the
-theme folder, the targets of links, the cron jobs, a host key for every
-server, a `composer.lock` that `composer validate` finds up to date with
+theme folder, the targets of links, the cron jobs, the files of `deploy/`
+and their mapping in `composer.json`, a host key for every server, a
+`composer.lock` that `composer validate` finds up to date with
 `composer.json` where the runner has Composer, as GitHub's Ubuntu runners
 do) before it connects anywhere. Then it sends the deploy scripts in
 `server/` over SSH to each website of the environment, twice: first every
@@ -23,11 +24,25 @@ Slack, also after a failed step or a cancel.
 Before any website changes, each Drupal website says what runs there (see
 [What the servers keep](#what-the-servers-keep)) and stops the deploy if:
 
+- `DRUPAL_ENVIRONMENT` is missing in the website's login shell (not
+  exported, or empty) or names another environment than the one the deploy
+  goes to: Drupal picks its settings by it ([Set up a
+  project](#set-up-a-project), step 4);
 - the commit does not contain the one the website runs (it is older, or
   on a branch beside it): its code would meet a database that newer update
   hooks may have changed (`older_code`; a [rollback](#rollback) goes on);
-- its PHP or a PHP extension does not meet what `composer.lock` requires
+- its PHP or a PHP extension, with the `~/cnf/php.ini` that the deploy
+  writes on OpsOne, does not meet what `composer.lock` requires
   (`composer check-platform-reqs`);
+- a file for OpsOne's `~/cnf` would not apply: PHP does not start cleanly
+  with that `php.ini` or would lose an extension it loads by hand,
+  `waf-apply` would refuse a line of `deploy/modsecurity/waf.conf`, two of
+  its rules share an id, or the website's user may not run the command that
+  applies a file ([OpsOne](#opsone-managed-server));
+- a services file of the environment does not parse as Drupal reads it,
+  with the Symfony YAML of the code that runs there (a new checkout has
+  none yet, and is not checked; [Files for the
+  servers](#files-for-the-servers));
 - nvm cannot switch to the Node.js version of the theme's `.nvmrc` (or of
   the project's, when there are `commands`);
 - configuration was changed on the site since the last deploy, which
@@ -40,63 +55,74 @@ On each Drupal website, in the checkout in the website's home:
 
 1. Fetches the exact commit. Stops, changing nothing, if the checkout has
    local changes, if files that git does not track are where the commit
-   puts its own (also ignored ones, such as a `settings.php` that the former
-   deploy scripts wrote and that the commit now adds, or a link where the
-   commit needs a folder), if Drush cannot reach the database of a site
+   puts its own (also ignored ones, or a link where the commit needs a
+   folder), if Drush cannot reach the database of a site
    that a deploy has seen installed, if the project has cron jobs and
    the crontab cannot take them, or, decoupled, if the web root leads
    into the checkout, is no folder or has a `.htaccess` that no deploy
    wrote. A new checkout takes every commit
-   until a deploy sees Drupal installed. Three cases go on, and the
+   until a deploy sees Drupal installed. Two cases go on, and the
    database check, maintenance mode and the dump follow
-   `composer install`: the commit adds a site's `settings.php`; the code on
-   the server does not start while the database answers; Drush itself does
-   not run (a new PHP version, a broken `vendor/`). The commit may hold the
+   `composer install`: the code on the server does not start while the
+   database answers; Drush itself does not run (a new PHP version, a broken
+   `vendor/`). The commit may hold the
    fix; if Drupal still does not start then, the deploy stops there.
-2. Maintenance mode on (production by default), then a database dump
+2. On OpsOne's Managed Server: writes `~/cnf/waf.conf` from
+   `deploy/modsecurity/waf.conf` and applies it with `waf-apply` (on every
+   deploy: it applies nothing when its rules run already), then
+   `~/cnf/php.ini` from `deploy/php/php.ini` and the extensions that
+   `composer.lock` requires, and
+   reloads the website's PHP when that file changed ([OpsOne](#opsone-managed-server)).
+   A file that does not apply is put back, and the deploy stops there.
+3. Maintenance mode on (production by default), then a database dump
    (`drush sql:dump --gzip`) into `~/db-dumps`, readable by the website's
    user only. The dump counts only when gzip reads it to its end, it is not
    near empty, and a dump of mysqldump, MariaDB or pg_dump ends with their
    last line; otherwise the deploy stops before the checkout, and
    maintenance mode goes off again (unless it was on before).
-3. Lifts Drupal's write protection of the site folders (`web/sites/*` with
-   a `settings.php`) and their `settings.php`, `settings.local.php` and
-   `services.yml`, checks out the commit (and that it left no file behind),
+4. Lifts Drupal's write protection of the site folders (`web/sites/*` with
+   a `settings.php`) and of the files in them that Drupal's status report
+   protects (`settings.php`, which Composer's scaffold writes,
+   `settings.local.php` and `services.yml`), checks out the commit (and that
+   it left no file behind),
    `composer install --no-dev --optimize-autoloader`. A rollback with
    `restore-dump` imports its dump here.
-4. `drush deploy` (a warning names configuration that still differs from
+5. `drush deploy` (a warning names configuration that still differs from
    the export after it); for a decoupled project `drush turbo-core:setup`; where
    Locale is on, `drush locale:check` and `drush locale:update` (a failure
    there is a warning: localize.drupal.org being down must not keep the site
    offline).
-5. Decoupled: writes the web root's `.htaccess` from `deploy/routing.htaccess`
-   with the app's port, and links `cms` to the checkout's `web/`. Its first
-   lines mark it as the deploy's, for this version and, in a rollback to
-   one of their tags, for v0.3.0 to v0.5.0.
-6. The links of `deploy.yml`, the theme build, the project's commands.
-7. Write protection again (also when a step fails; not after the stops of
+6. Decoupled: writes the web root's `.htaccess` from
+   `deploy/apache-decoupled/routing.htaccess` with the app's port, and links
+   `cms` to the checkout's `web/`. Its first line marks it as the deploy's.
+7. The links of `deploy.yml`, the theme build, the project's commands.
+8. Write protection again (also when a step fails; not after the stops of
    a first deploy before Drupal is installed, which leave the site folder
-   writable for the settings and the installer until the next deploy),
+   writable for the installer until the next deploy),
    maintenance mode off
    (also when a failed deploy left it on), `drush cache:rebuild`, the
-   jobs of `deploy/crontab` in the website's crontab (see
+   jobs of `deploy/cron/crontab` in the website's crontab (see
    [Cron jobs](#cron-jobs)), old dumps removed.
-8. Checks what the deploy left: errors (also critical ones and alerts)
+9. Checks what the deploy left: errors (also critical ones and alerts)
    that Drupal logged since it began (dblog), errors of the status report that it did not have before
    (`status_report`: a warning by default, or a failed deploy), and
    development modules that are on (`dev_modules`). Each is a warning, as
    the site runs the new code by then; `status_report: stop` fails the
    deploy instead.
 
-The deploy changes no tracked file: what differs per environment comes
-from the environment (settings that read environment variables, Config
-Split), and files such as `robots.txt` come from the Composer scaffold. A
-tracked file that changes on the server (a committed build, a file edited
-by hand) stops the next deploy. The checkout leaves files that git does
-not track where they are, such as `settings.local.php`, keys or the files
-visitors upload into an ignored folder (turbo-next's `keys/` and
-`private/`); Composer still renews its own (`vendor/`, contributed
-modules, scaffold files).
+The deploy changes no tracked file. What differs per environment is
+tracked as well, and the environment's name picks it: Drupal's settings
+by `DRUPAL_ENVIRONMENT` ([Files for the servers](#files-for-the-servers)),
+its configuration by Config Split. From the website's environment
+variables come only that name, the secrets and what the hoster gives
+(such as the database). Drupal's `.htaccess` and `robots.txt` (with the
+project's additions in `deploy/apache/`) and, where the project keeps its
+settings in `settings/`, `settings.php` come from the Composer scaffold. A tracked file that changes on the server (a
+committed build, a file edited by hand) stops the next deploy. The
+checkout leaves files that git does not track where they are, such as
+keys or the files visitors upload into an ignored folder (turbo-next's
+`keys/` and `private/`); Composer still renews its own (`vendor/`,
+contributed modules, scaffold files).
 
 A deploy that stopped after it began to change the checkout is taken up by
 the next one, which forces its checkout (files that git does not track
@@ -139,7 +165,7 @@ deploys off one website.
 ## Set up a project
 
 1. Copy [examples/release.yml](examples/release.yml) to
-   `.github/workflows/release.yml`. It deploys stage on a push to `main`,
+   `.github/workflows/release.yml`. It deploys staging on a push to `main`,
    integration on a published pre-release, and production when started by
    hand on a stable tag `vX.Y.Z`; started by hand, it also takes a
    [rollback](#rollback). A tag can be moved by whoever may push to
@@ -160,12 +186,17 @@ deploys off one website.
    | `DEPLOY_APP_PRIVATE_KEY` | secret | Private key of that App |
 
 4. On each website: the public SSH key in `~/.ssh/authorized_keys`, and the
-   environment values the project reads, where both the web server's PHP
-   and the login shell that a deploy runs Drush in see them (for example
-   in the hoster's control panel). On a Drupal website, a `settings.local.php` with the database and
-   the hash salt, if the project's `settings.php` reads them from there,
-   readable by the website's user only (`chmod 600`, where PHP runs as that
-   user, as on OpsOne; else `640` with the web server's group). A
+   website's environment variables, where the web server's PHP and the
+   login shell that a deploy, Drush and the cron jobs run in all see them
+   (on OpsOne the website's Custom JSON, see
+   [OpsOne](#opsone-managed-server)). They hold secrets only, with one
+   more on a Drupal website: `DRUPAL_ENVIRONMENT`, the environment's name
+   in `deploy.yml` (such as `staging` or `production`), by which Drupal
+   picks its settings. The secrets are what the project reads: the database
+   where the hoster does not give it (OpsOne gives `DB_HOST`, `DB_NAME`,
+   `DB_USERNAME`, `DB_PASSWORD`), the hash salt, the keys of other
+   services. No `settings.local.php` or other file of settings is kept on
+   a server by hand. A
    project that is not decoupled needs the website's web root to serve the
    checkout's `web/`: set it at the hoster, or link it from `deploy.yml`
    (`links: { www: web }` makes `~/www` a link to it; a folder there is
@@ -237,7 +268,7 @@ does not name is refused, except at the top a key that starts with `x-`
 
 | Key | Default | Meaning |
 |---|---|---|
-| `decoupled` | `auto` | `auto`: decoupled when `<app_dir>/package.json` exists and the project is `helga-agentur/turbo-next` itself (name in `composer.json`) or requires it (`composer.lock`); app websites listed while this does not hold are refused. Or `true`, `false` (leaves the app websites out). A decoupled project needs `deploy/routing.htaccess` with a proxy to `127.0.0.1:3000`. |
+| `decoupled` | `auto` | `auto`: decoupled when `<app_dir>/package.json` exists and the project is `helga-agentur/turbo-next` itself (name in `composer.json`) or requires it (`composer.lock`); app websites listed while this does not hold are refused. Or `true`, `false` (leaves the app websites out). A decoupled project needs `deploy/apache-decoupled/routing.htaccess` with a proxy to `127.0.0.1:3000`. |
 | `slack.channel` | none | Slack channel ID. Without it nothing is posted. The bot has to be a member of the channel. |
 | `slack.notify` | `[integration, production]` | Environments that report to Slack. |
 | `known_hosts` | required | Host keys of the servers, lines as `ssh-keyscan -t ed25519 <host>` prints them (a list, or a block of lines). Check them against a known source. |
@@ -245,7 +276,7 @@ does not name is refused, except at the top a key that starts with `x-`
 | `dumps_keep` | `2` on production, else `1` | Database dumps kept per checkout in `~/db-dumps`. A deploy that takes up an unfinished one removes none, nor does a rollback. |
 | `composer_dev` | `false` | `true` installs `require-dev` on the servers too. |
 | `theme` | none | Theme folder: `npm ci`, then `npm run <theme_script>`, with the `.nvmrc` there if any. Its `package.json` with that script and `package-lock.json` have to be in the commit. |
-| `theme_script` | `live` | npm script of the theme build. |
+| `theme_script` | `build` | npm script of the theme build. |
 | `commands` | none | Commands run in the checkout at the end, one per line or a list, with `vendor/bin` and nvm's Node.js in `PATH`. |
 | `tags` | `stable` for production, `release` for integration, else `any` | The tag rule: `stable` takes only `vX.Y.Z`, `release` also `vX.Y.Z-suffix`, `any` every commit. |
 | `older_code` | `warn` where `tags` is `any`, else `stop` | A website that runs code the commit does not contain (older code, or a branch beside it): `stop` stops the deploy before any change, `warn` goes on with a warning. A [rollback](#rollback) goes on either way. |
@@ -256,55 +287,110 @@ does not name is refused, except at the top a key that starts with `x-`
 | `docroot` | `web` | Drupal's folder in the checkout. |
 | `app_dir` | `nextjs` | The app's folder in the repository, with `package.json` (a `build` script) and `package-lock.json`. |
 | `releases_keep` | `3` | Finished app releases kept. |
-| `environments.<name>.drupal` | required | The Drupal websites, each with `host`, `user`, `path` (checkout in the home, default `web`), `url` (checked at the end: it has to answer below 400, or 401 behind a password), `checks` (paths below `url` checked after it, with the same rule: a path such as `/user/login`, or a map with `path`, `status` (the code it has to answer with; redirects are followed unless it is a 3xx) and `contains` (text the answer has to hold; `{commit}` and `{short}` become the deployed commit), such as `{ path: /api/version, contains: "{short}" }`), `webroot` (decoupled: default `www`, outside the checkout), `links` (link in the home: file in the checkout; no link in the checkout, the web root or another link). |
+| `environments.<name>.drupal` | required | The Drupal websites, each with `host`, `user`, `path` (checkout in the home, default `web`), `url` (checked at the end: it has to answer below 400, or 401 behind a password), `checks` (paths below `url` checked after it, with the same rule: a path such as `/user/login`, or a map with `path`, `status` (the code it has to answer with; redirects are followed unless it is a 3xx) and `contains` (text the answer has to hold; `{commit}` and `{short}` become the deployed commit), such as `{ path: /api/version, contains: "{short}" }`), `webroot` (decoupled: default `www`, outside the checkout), `links` (link in the home: file in the checkout; no link in the checkout, the web root or another link, nor at `~/cnf`, `~/cnf/php.ini` or `~/cnf/waf.conf`, which the deploy writes). |
 | `environments.<name>.app` | decoupled: required | The app websites, each with `host`, `user`, `port` (1 to 65535), `restart` (command that stops the running app and starts it anew; a reload that keeps the port open, such as `pm2 reload` in cluster mode, never passes the check), `entry` (start file in the home that the daemon runs, default `app.js`, outside `path`), `path` (default `app`), `url`, `checks` (as for Drupal). The Drupal websites' routing uses the first app website's port: it changes with the Drupal deploy, before the app's, so a new port leaves the site without its app until the app's deploy is through (deploy such a change while you watch, and again if the app's deploy fails). |
 
 Paths (`path`, `webroot`, `entry`, `docroot`, `app_dir`, `theme`, `links`)
 are plain and relative: names of letters, digits, `.`, `_` and `-`, joined
-by `/`; no leading or trailing `/`, no `.` or `..` as a name. The environments `stage`,
+by `/`; no leading or trailing `/`, no `.` or `..` as a name. The environments `staging`,
 `integration` and `production` are the ones the example workflow knows.
 
 ## Files for the servers
 
-What a project gives its servers besides the code (cron jobs, PHP's
-settings, the web root's routing) sits in the folder `deploy/` at the
-project's root, next to `deploy.yml`, one file for each program, named
-after it:
+What a project gives its servers' programs besides the code (Apache's
+rules, the cron jobs, the firewall's rules, PHP's settings) sits in the
+folder `deploy/` at the project's root, next to `deploy.yml`, in a folder
+for each program, named after it, as DDEV names its own (`.ddev/php/`). A
+file keeps the name it has where it goes, or says what it is:
 
 | File | Read by | Content |
 |---|---|---|
-| `deploy/crontab` | the deploy | The cron jobs of the Drupal websites ([Cron jobs](#cron-jobs)) |
-| `deploy/routing.htaccess` | the deploy, decoupled | The web root's `.htaccess`: Drupal below `/cms`, the app everywhere else |
-| `deploy/php.ini` | the project: a link or a command in `deploy.yml`, DDEV | PHP's settings ([OpsOne](#opsone-managed-server)) |
+| `deploy/apache/prepend.htaccess` | Composer's scaffold | Rules before core's `.htaccess` in Drupal's web root |
+| `deploy/apache/append.htaccess` | Composer's scaffold | Rules after core's `.htaccess` |
+| `deploy/apache/append.robots.txt` | Composer's scaffold | Lines after core's `robots.txt`. Where the project is decoupled, crawlers get the app's `/robots.txt` instead. |
+| `deploy/apache-decoupled/routing.htaccess` | the deploy, decoupled | The `.htaccess` of the web root in front of Drupal and the app: Drupal below `/cms`, the app everywhere else |
+| `deploy/cron/crontab` | the deploy | The cron jobs of the Drupal websites ([Cron jobs](#cron-jobs)) |
+| `deploy/modsecurity/waf.conf` | the deploy, to `~/cnf/waf.conf` on OpsOne | The firewall's rules: OpsOne's recommended ones and the project's, such as turbo-next's for JSON:API ([OpsOne](#opsone-managed-server)) |
+| `deploy/php/php.ini` | the deploy, to `~/cnf/php.ini` on OpsOne; DDEV | PHP's settings, the same in every environment ([OpsOne](#opsone-managed-server)) |
 
-A program that needs several files gets a folder of its own, such as
-`deploy/nginx/`. What Drupal reads stays where Drupal reads it:
-`settings.php` (and a `settings.local.php` on the server) in
-`web/sites/default`, the configuration in `config/sync`.
+A project has only the files it needs. Another file in `deploy/` stops the
+deploy before it connects anywhere, and so does a file of `deploy/apache/`
+that `composer.json` does not map: either would do nothing. So do a link
+in `deploy/`, of which the servers would read the target's name, and a
+mapping to a file of `deploy/` that the commit lacks, which would stop
+`composer install` on each server. Composer's
+scaffold writes Drupal's `.htaccess` and `robots.txt` with the project's
+additions on every `composer install`, in DDEV as on the servers; the same
+for every environment, so a rule for production only takes a condition on
+the host name:
 
-Up to v0.5.0 the folder was `conf/`. Move the files in the commit that
-changes the workflow to v0.6.0, not before: v0.5.0 would find no
-`conf/crontab` and take the cron jobs off the servers. Move each file
-(`mkdir -p deploy`, then `git mv conf/<file> deploy/<file>`; `git mv conf
-deploy` puts the folder inside an existing `deploy/`), and change the
-paths that name them: `commands` and `links` in `deploy.yml`, DDEV's
-`PHP_INI_SCAN_DIR`. Refused: a commit that still has `conf/crontab` or
-`conf/routing.htaccess` (except in a [rollback](#rollback) to a commit from
-before the move, which reads them there), a folder `deploy/conf/`, and a
-command that names `conf` (also `./conf/` or `$PWD/conf/`) when the commit
-has none.
+```json
+"extra": {
+  "drupal-scaffold": {
+    "file-mapping": {
+      "[web-root]/.htaccess": {
+        "prepend": "deploy/apache/prepend.htaccess",
+        "append": "deploy/apache/append.htaccess"
+      },
+      "[web-root]/robots.txt": { "append": "deploy/apache/append.robots.txt" }
+    }
+  }
+}
+```
 
-A link into the folder, such as `~/cnf/php.ini`, leads nowhere from the
-checkout until the links step of the deploy that moves it, and Composer
-and `drush deploy` run without the file. If it holds something they need,
-such as a PHP extension, commit a link `conf` to `deploy` (`ln -s deploy
-conf`) with the move, and remove it only when every website of every
-environment has deployed a commit that has it: integration and production
-deploy tags, and may skip commits.
+What Drupal reads stays with Drupal: the configuration in `config/sync`,
+and its settings either tracked in `web/sites/default` or, as in
+selectron, in `settings/`, from which Composer's scaffold writes
+`settings.php`. Drupal picks the files of its environment by
+`DRUPAL_ENVIRONMENT`: on a server the environment's name in `deploy.yml`,
+in DDEV `local`. `settings.php` loads `settings.project.php`, then on a
+server `settings.<environment>.php`, in DDEV `settings.ddev.php` and
+`settings.local.php`; the services files (YAML in
+`$settings['container_yamls']`) follow in the same order:
+`project.services.yml`, then the environment's (in DDEV core's
+`development.services.yml` and `local.services.yml`). A services file is
+there only where something differs from core's defaults; core skips a
+listed one that does not exist. In selectron's model:
+
+| File | Content |
+|---|---|
+| `settings/assets/settings.php` | Written to `web/sites/default/settings.php` by Composer's scaffold on every `composer install` (`"[web-root]/sites/default/settings.php": "settings/assets/settings.php"` in `extra.drupal-scaffold.file-mapping`): not tracked there. It requires core's `default.settings.php` first, then loads and lists the files below in the order above. |
+| `settings/settings.project.php` | The settings of every environment. |
+| `settings/project.services.yml` | The services settings of every environment. |
+| `settings/settings.<environment>.php` | On a server, the settings of its environment (`production`, `staging`, `integration`). The deploy stops before it connects anywhere when the commit lacks the file of the environment it goes to; `settings.php` stops Drupal on a missing name, or one without a file. |
+| `settings/<environment>.services.yml` | The services settings of that environment, on top of `project.services.yml`. |
+| `settings/settings.local.php` | In DDEV, the settings of `local`, tracked, after DDEV's own `web/sites/default/settings.ddev.php`, so they can override DDEV's defaults. It lists core's `web/sites/development.services.yml`, then `settings/local.services.yml`. |
+| `settings/local.services.yml` | What local development adds to core's `development.services.yml`: Twig's debugging (`twig.config` with `debug: true`, `auto_reload: true` and `cache: false`). |
+| `web/sites/default/default.services.yml`, `web/sites/development.services.yml` | Core's, written by Composer's scaffold unchanged: not tracked. |
+
+Drupal replaces a whole parameter with each services file, so a file
+copies each parameter it changes whole, from the current
+`default.services.yml`. The project keeps no `services.yml` of its own
+and no file of one developer's own: their switches for Twig and the render
+caches are on Drupal's Development settings page, and with the settings in
+`settings/`, a `settings.local.php` in `web/sites/default`, as Drupal's
+documentation has it, is not loaded. Where a project tracks `settings.php`
+in `web/sites/default`, the same names lie beside it, `settings.local.php`
+tracked as well. The deploy checks
+before any change that the services files of the environment parse, and
+has nothing else to do for them: they come with the commit, and `drush
+deploy` rebuilds the container.
+
+DDEV's part, in `.ddev/config.yaml` (the `:` at the start keeps PHP's own
+folder):
+
+```yaml
+web_environment:
+  - DRUPAL_ENVIRONMENT=local
+  - PHP_INI_SCAN_DIR=:/var/www/html/deploy/php
+```
+
+Secrets come from the website's environment variables (step 4 of [Set up
+a project](#set-up-a-project)).
 
 ## Cron jobs
 
-A project that has `deploy/crontab` gets its jobs into the crontab of each
+A project that has `deploy/cron/crontab` gets its jobs into the crontab of each
 Drupal website, written anew by every deploy:
 
 ```
@@ -336,8 +422,7 @@ nothing until a deploy finishes.
 The jobs stand between two marks that name the checkout, `# BEGIN
 helga-agentur/drupal-deploy: ~/<path>, …` and `# END
 helga-agentur/drupal-deploy: ~/<path>`; every other line of the crontab
-stays, such as the hoster's own lines. The marks of v0.2.0, which name
-`helga-agentur/deploy`, count as well. When the project removes
+stays, such as the hoster's own lines. When the project removes
 its jobs, the next deploy removes the marked lines. A job that the crontab has
 outside the marks (Drupal's cron set up by hand or by the hoster) runs in
 addition: remove it.
@@ -354,11 +439,9 @@ production and integration by default.
 The run uses the workflow file and the action of that tag: a tag from
 before the project's workflow had the `rollback` input cannot be rolled
 back to this way. [From a machine](#run-it-from-a-machine), with
-`DEPLOY_ROLLBACK=1`, any commit can; one from before the move to
-`deploy/` (v0.6.0) gets its files for the servers from `conf/`. Across that
-move a link into the folder, such as `~/cnf/php.ini`, leads nowhere until
-the rollback's links step: if Composer or `drush deploy` need the file,
-replace the link on each website with a copy of its file first.
+`DEPLOY_ROLLBACK=1`, any commit that the checks before any change let
+through can, but one from before a change of the servers (such as the
+move of the settings to `settings/`) may not start there.
 
 On each Drupal website, a rollback is a deploy: maintenance mode, a dump,
 the checkout, `composer install`, `drush deploy`. The database stays as it
@@ -403,36 +486,66 @@ In `~/.deploy` of each website's user, per checkout (named after its
 - `<path>.config-status`: the configuration that still differed from the
   export after the last deploy, for the next one's check.
 
+On OpsOne, `~/.deploy/cnf/` keeps a copy of each `php.ini` and `waf.conf`
+that a deploy replaced in `~/cnf` without the deploy's mark (OpsOne's
+own, or one changed by hand), named with the time
+(`php.ini.20261216T093000Z`); `~/.deploy/php.ini.applied` is the
+`~/cnf/php.ini` of the last reload of PHP.
+
 Each app release holds a `.deploy-revision` with the commit and ref it was
 built from and when.
 
 ## OpsOne Managed Server
 
-What a turbo-next project needs there, measured on 2026-12-14:
+What a turbo-next project needs there, measured on 2026-12-14 and
+2026-12-16:
 
+- A website's environment variables go into its Custom JSON:
+  `{"envvar": {"DRUPAL_ENVIRONMENT": "staging", "…": "…"}}`. OpsOne gives
+  its own (`DB_*`, `WEBSITE_*`) to PHP through Apache, and exports them
+  in `~/.zshenv`, which the login shell of a deploy and the cron jobs
+  read (`~/.bash_profile` loads it). OpsOne documents Custom JSON values
+  for PHP only, and the deploy checks before any change that the shell
+  exports `DRUPAL_ENVIRONMENT`. Should it say the shell lacks it, export
+  it and the other values that Drush and the cron jobs need in
+  `~/cnf/environment` as well (`export DRUPAL_ENVIRONMENT=staging`), which
+  `~/.zshenv` loads last: the shell and the cron jobs see that file, PHP
+  does not, also not after `php-restart`. The deploy checks the shell's
+  value only; a wrong value in the Custom JSON shows in the site.
 - Two websites per environment: one of type PHP or Drupal with the domain
   (`webroot: www` is its web root), one of type Node.js.
 - The Node.js website's daemon runs `~/app.js`: `entry: app.js`. The port
   is the website's `WEBSITE_PORT`. Restart:
   `sudo /usr/bin/monit monitor nodejs-<website> >/dev/null 2>&1; sudo /usr/sbin/service nodejs-<website> restart`
   (what OpsOne's `nodejs-restart` alias runs).
-- PHP reads a linked `~/cnf/php.ini` (`links: { cnf/php.ini: deploy/php.ini }`)
-  only after a reload: add
-  `sudo /usr/sbin/service php85-$(id -un) reload` to `commands` (the number
-  is the website's PHP version). The command line's PHP, which runs
-  Composer and Drush, reads the file too, through `PHP_INI_SCAN_DIR`.
-- The PHP extension `sodium` is installed but not loaded, and turbo-next
-  needs it (`lcobucci/jwt`). DDEV's PHP has it built in, so the line cannot
-  go into a `deploy/php.ini` that DDEV loads as well. Instead of the link,
-  write the file in `commands`, before the reload:
-  `(cat deploy/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini`
-  (it replaces OpsOne's template there, which holds comments only).
-  Written there, a changed `deploy/php.ini` reaches Composer and
-  `drush deploy` one deploy later than a link would. Before the first
-  deploy, add the line by hand, as `composer install` checks it before
-  the commands run:
-  `(cat ~/cnf/php.ini; echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini`
-  (safe also where `~/cnf/php.ini` is still a link into the checkout).
+- The deploy writes `~/cnf/php.ini` and `~/cnf/waf.conf` from the commit,
+  each with a first line that marks it as the deploy's, and applies them
+  before maintenance mode and the dump (step 2 of [What a deploy
+  does](#what-a-deploy-does)); `links` cannot put a link there. Change them in
+  the project only: the next deploy replaces them. Where the commit
+  brings `deploy/php/php.ini` or a file for `~/cnf`, a website without `~/cnf`,
+  or whose PHP does not read it, stops the deploy before any change: the
+  deploy supports OpsOne's Managed Server only. Both apply before the new
+  code: an extension that the new commit no longer requires is gone while
+  the old code runs in maintenance mode.
+- PHP reads every `*.ini` in `~/cnf` (`PHP_INI_SCAN_DIR`): the command
+  line's PHP, which runs Composer and Drush, at its next start, the web
+  server's after `sudo /usr/sbin/service $PHP_VERSION-<website> reload`
+  (`php-reload`), which the deploy runs when `~/cnf/php.ini` changed or
+  no deploy saw it applied. That file holds `deploy/php/php.ini`, and below it
+  a line `extension = <name>.so` for each extension that `composer.lock`
+  requires and OpsOne has installed but does not load (on 2026-12-16:
+  imagick, ldap, redis, smbclient, sodium, ssh2 and xsl). turbo-next
+  needs sodium (`lcobucci/jwt`). DDEV's PHP has these built in or loaded
+  (sodium, redis, imagick, ldap, xsl) and warns at each start about a
+  second load, so their lines cannot go into `deploy/php/php.ini`: require
+  each extension the project needs in `composer.json` (`"ext-redis":
+  "*"`), also one that a package only suggests. The check before any
+  change runs `composer check-platform-reqs` with that file in place of
+  `~/cnf/php.ini`; where no deploy wrote `~/cnf/php.ini`, it also stops
+  when PHP would no longer load an extension that the file loads. A
+  rollback to a commit without `deploy/php/php.ini` writes the extensions
+  alone.
 - Cron: the crontab starts with a `SHELL=` line, a wrapper that sends the
   jobs' output to syslog (`grep 'CRON \[<website>\]' /var/log/syslog`);
   it stays. The wrapper evaluates each job once more: runs of spaces
@@ -443,10 +556,23 @@ What a turbo-next project needs there, measured on 2026-12-14:
   with `crontab -e`, or it runs twice.
 - A website of type PHP has no Node.js: a theme build there needs `"nvm": true`
   in the website's Custom JSON.
-- The firewall needs the rule of turbo-next's
-  `examples/modsecurity-jsonapi.conf` (`proxy/modsecurity-jsonapi.conf` in
-  turbo-next before its framework release) in `~/cnf/waf.conf` of the
-  Drupal website.
+- The firewall (ModSecurity with the OWASP Core Rule Set) answers the
+  app's JSON:API requests (`application/vnd.api+json`) and the form's file
+  upload (`application/octet-stream`) with 403. `deploy/modsecurity/waf.conf` holds a
+  website's rules whole: OpsOne's recommended ones, which a new website's
+  `~/cnf/waf.conf` holds (copy them into the project once), and
+  turbo-next's `examples/modsecurity-jsonapi.conf`, which lets those
+  requests through. A project without the file keeps each website's own.
+  `waf-apply` takes only comments and rules (`SecRule`, `SecAction`,
+  `SecRuleRemoveById` and a few more; no `Include`, no `<IfModule>`): the
+  check before any change refuses other lines. It then tests Apache's
+  whole configuration with the file and only then applies it, with a
+  reload of Apache; a file that fails the test, such as one with an id
+  that another rule has, keeps the rules that ran before and stops the
+  deploy. While another apply runs on the server ("Another configtest is
+  already running."), the deploy tries again, up to 6 times in a minute.
+  A rollback to a commit without `deploy/modsecurity/waf.conf` keeps the rules that
+  run.
 
 ## Run it from a machine
 
@@ -455,7 +581,7 @@ checked out (and pushed: the servers fetch it from GitHub) and SSH access to
 the websites,
 
 ```bash
-DEPLOY_ENVIRONMENT=stage bash /path/to/deploy/bin/deploy
+DEPLOY_ENVIRONMENT=staging bash /path/to/deploy/bin/deploy
 ```
 
 `DEPLOY_DRY_RUN=1` runs every check and shows what would be sent to each
@@ -476,23 +602,36 @@ Remove the old deploy scripts (`release*.sh`, `drupal_release.sh`,
 deploy workflows (`release-*.yml`, `deploy-ssh.yml`, `slack-notify.yml`,
 `version-check.yml`). What they did that this action does not:
 
-- `.htaccess` additions: into the Composer scaffold (`addOns/` with
-  `append`/`prepend`), where they survive every `composer install`. A
-  redirect for production only (such as one to `www`) cannot go there, since
-  the scaffold is the same for every environment: write it with a condition
-  on the host name, or set it at the hoster.
+- `.htaccess` additions (such as `addOns/htaccess_pre.txt` and
+  `addOns/htaccess_post.txt`): into `deploy/apache/prepend.htaccess` and
+  `deploy/apache/append.htaccess`, mapped in `composer.json` ([Files for the
+  servers](#files-for-the-servers)), where they survive every `composer
+  install`. A redirect for production only (such as one to `www`) cannot
+  go there, since the scaffold is the same for every environment: write it
+  with a condition on the host name, or set it at the hoster.
 - `web.config` removal: the scaffold maps `web.config` to `false`.
 - A `robots.txt` closed outside production, or one of the project's own:
-  `robots.txt` comes from the scaffold, the same for every environment.
-  Keep crawlers off other environments with a password or a header at the
-  hoster.
-- `settings.php` written on the server: track it, with what differs per
-  environment read from environment variables (and Config Split for
-  config), and secrets such as the database in a `settings.local.php` that
-  stays on the server. Right before the first deploy that adds the
-  tracked `settings.php`, move the server's own one away (its database and
-  hash salt into `settings.local.php`): the deploy stops while it is in
-  the way, and the site is offline from the move until that deploy ran.
+  `robots.txt` comes from the scaffold, the same for every environment, with
+  the project's lines from `deploy/apache/append.robots.txt`. Keep crawlers
+  off other environments with a password or a header at the hoster.
+- `settings.php` written on the server: the settings go into the commit
+  ([Files for the servers](#files-for-the-servers)), either into
+  `settings/`, from which the first deploy's `composer install` writes
+  `web/sites/default/settings.php` over the server's own, or tracked in
+  `web/sites/default`, where the server's own `settings.php` and
+  `settings.local.php` stop the first deploy: move them away right before
+  it (`chmod u+w web/sites/default` first). Before that deploy, give each
+  Drupal website `DRUPAL_ENVIRONMENT` with its environment's name in
+  `deploy.yml` and the secrets the server's files held, as environment
+  variables (the database from the hoster's, where it has them). With
+  `settings/`, remove the server's `settings.local.php` after that deploy
+  (`chmod u+w web/sites/default` first; the next deploy protects the
+  folder again).
+- On OpsOne, settings in `~/cnf/php.ini` and rules in `~/cnf/waf.conf`:
+  into `deploy/php/php.ini` and `deploy/modsecurity/waf.conf` (OpsOne's
+  recommended rules too). The first deploy with them replaces both files and keeps a copy of
+  the old ones in `~/.deploy/cnf/`. A link of `~/cnf/php.ini` into the
+  checkout goes as well, and so does its line in `links`.
 - Decoupled: a `.htaccess` in the web root (file or link, such as one to
   `proxy/.htaccess`) and a `cms` there that is not a link stop the first
   deploy. Move them away right before it: the site outside `/cms` is down
@@ -509,12 +648,16 @@ Check that the site runs without `require-dev` first, or set
 ## Development
 
 `bash test/dry-run.sh` checks config reading, the decoupled detection, the
-tag rule and the values for the servers without connecting anywhere.
+tag rule, the files of `deploy/` and the values for the servers without
+connecting anywhere.
 `bash test/crontab.sh` checks the cron jobs step with a stand-in `crontab`,
 and runs the written jobs as cron does. `bash test/server.sh` checks the
+check of `DRUPAL_ENVIRONMENT`, the mark of the routing `.htaccess`, the
 order of commits, the check of a dump, the records and the dump a rollback
-restores, the time limits, and the checks of changed configuration and of
-the status report, with a stand-in Drush.
+restores, the time limits, the checks of changed configuration and of
+the status report, with a stand-in Drush, the check of the services files
+with Symfony's YAML parser where Composer can fetch it, and the files for
+OpsOne's `~/cnf`, with stand-ins for PHP, Composer and sudo.
 
 ## License
 

@@ -110,7 +110,7 @@ show_revision() {
   local commit ref deployed by result
   commit=$(revision_value commit)
   if [ -z "$commit" ]; then
-    echo "~/$DEPLOY_PATH has no record of a deploy yet (the first with this version)."
+    echo "~/$DEPLOY_PATH has no record of a deploy yet."
     return 0
   fi
   ref=$(revision_value ref)
