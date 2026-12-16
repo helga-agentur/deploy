@@ -11,7 +11,8 @@ The action runs on GitHub Actions in the project's checkout. It reads the
 project's `deploy.yml` and checks every setting, the tag rule and the files
 the deploy needs from the project (the app folder, the routing file, the
 theme folder, the targets of links, the cron jobs, the files of `deploy/`
-and their mapping in `composer.json`, a host key for every server, a
+and `assets/scaffold/` and their mapping in `composer.json`, Drupal's
+settings of the environment, a host key for every server, a
 `composer.lock` that `composer validate` finds up to date with
 `composer.json` where the runner has Composer, as GitHub's Ubuntu runners
 do) before it connects anywhere. Then it sends the deploy scripts in
@@ -41,8 +42,8 @@ Before any website changes, each Drupal website says what runs there (see
   applies a file ([OpsOne](#opsone-managed-server));
 - a services file of the environment does not parse as Drupal reads it,
   with the Symfony YAML of the code that runs there (a new checkout has
-  none yet, and is not checked; [Files for the
-  servers](#files-for-the-servers));
+  none yet, and is not checked; [Files for
+  Composer](#files-for-composer));
 - nvm cannot switch to the Node.js version of the theme's `.nvmrc` (or of
   the project's, when there are `commands`);
 - configuration was changed on the site since the last deploy, which
@@ -82,8 +83,9 @@ On each Drupal website, in the checkout in the website's home:
    maintenance mode goes off again (unless it was on before).
 4. Lifts Drupal's write protection of the site folders (`web/sites/*` with
    a `settings.php`) and of the files in them that Drupal's status report
-   protects (`settings.php`, which Composer's scaffold writes,
-   `settings.local.php` and `services.yml`), checks out the commit (and that
+   protects (`settings.php`, `settings.local.php` and `services.yml`),
+   since Composer's scaffold writes into the site folder, checks out the
+   commit (and that
    it left no file behind),
    `composer install --no-dev --optimize-autoloader`. A rollback with
    `restore-dump` imports its dump here.
@@ -112,12 +114,12 @@ On each Drupal website, in the checkout in the website's home:
 
 The deploy changes no tracked file. What differs per environment is
 tracked as well, and the environment's name picks it: Drupal's settings
-by `DRUPAL_ENVIRONMENT` ([Files for the servers](#files-for-the-servers)),
+by `DRUPAL_ENVIRONMENT` ([Files for Composer](#files-for-composer)),
 its configuration by Config Split. From the website's environment
 variables come only that name, the secrets and what the hoster gives
-(such as the database). Drupal's `.htaccess` and `robots.txt` (with the
-project's additions in `deploy/apache/`) and, where the project keeps its
-settings in `settings/`, `settings.php` come from the Composer scaffold. A tracked file that changes on the server (a
+(such as the database). Drupal's `.htaccess`, `robots.txt` and the
+project's files in `web/sites/default` come from Composer's scaffold,
+with the project's own content from `assets/scaffold/`. A tracked file that changes on the server (a
 committed build, a file edited by hand) stops the next deploy. The
 checkout leaves files that git does not track where they are, such as
 keys or the files visitors upload into an ignored folder (turbo-next's
@@ -174,7 +176,9 @@ deploys off one website.
 2. Write `deploy.yml` in the project's root: start from
    [examples/deploy.yml](examples/deploy.yml) or, for turbo-next,
    [examples/deploy-decoupled.yml](examples/deploy-decoupled.yml). Remove
-   from the workflow what the project has no environment for.
+   from the workflow what the project has no environment for. Drupal's
+   settings go into `assets/scaffold/`, mapped in `composer.json` ([Files
+   for Composer](#files-for-composer)).
 3. Secrets and variables of the repository (on GitHub Free, private
    repositories get no organization secrets):
 
@@ -297,87 +301,113 @@ by `/`; no leading or trailing `/`, no `.` or `..` as a name. The environments `
 
 ## Files for the servers
 
-What a project gives its servers' programs besides the code (Apache's
-rules, the cron jobs, the firewall's rules, PHP's settings) sits in the
+What the deploy writes for the servers' programs besides the code (Apache's
+routing, the cron jobs, the firewall's rules, PHP's settings) sits in the
 folder `deploy/` at the project's root, next to `deploy.yml`, in a folder
 for each program, named after it, as DDEV names its own (`.ddev/php/`). A
 file keeps the name it has where it goes, or says what it is:
 
-| File | Read by | Content |
+| File | Where the deploy writes it | Content |
 |---|---|---|
-| `deploy/apache/prepend.htaccess` | Composer's scaffold | Rules before core's `.htaccess` in Drupal's web root |
-| `deploy/apache/append.htaccess` | Composer's scaffold | Rules after core's `.htaccess` |
-| `deploy/apache/append.robots.txt` | Composer's scaffold | Lines after core's `robots.txt`. Where the project is decoupled, crawlers get the app's `/robots.txt` instead. |
-| `deploy/apache-decoupled/routing.htaccess` | the deploy, decoupled | The `.htaccess` of the web root in front of Drupal and the app: Drupal below `/cms`, the app everywhere else |
-| `deploy/cron/crontab` | the deploy | The cron jobs of the Drupal websites ([Cron jobs](#cron-jobs)) |
-| `deploy/modsecurity/waf.conf` | the deploy, to `~/cnf/waf.conf` on OpsOne | The firewall's rules: OpsOne's recommended ones and the project's, such as turbo-next's for JSON:API ([OpsOne](#opsone-managed-server)) |
-| `deploy/php/php.ini` | the deploy, to `~/cnf/php.ini` on OpsOne; DDEV | PHP's settings, the same in every environment ([OpsOne](#opsone-managed-server)) |
+| `deploy/apache-decoupled/routing.htaccess` | The `.htaccess` of the web root in front of Drupal and the app, in a decoupled project | Drupal below `/cms`, the app everywhere else |
+| `deploy/cron/crontab` | The crontab of each Drupal website | The cron jobs ([Cron jobs](#cron-jobs)) |
+| `deploy/modsecurity/waf.conf` | `~/cnf/waf.conf` on OpsOne | The firewall's rules: OpsOne's recommended ones and the project's, such as turbo-next's for JSON:API ([OpsOne](#opsone-managed-server)) |
+| `deploy/php/php.ini` | `~/cnf/php.ini` on OpsOne; DDEV reads it as well | PHP's settings, the same in every environment ([OpsOne](#opsone-managed-server)) |
 
 A project has only the files it needs. Another file in `deploy/` stops the
-deploy before it connects anywhere, and so does a file of `deploy/apache/`
-that `composer.json` does not map: either would do nothing. So do a link
-in `deploy/`, of which the servers would read the target's name, and a
-mapping to a file of `deploy/` that the commit lacks, which would stop
-`composer install` on each server. Composer's
-scaffold writes Drupal's `.htaccess` and `robots.txt` with the project's
-additions on every `composer install`, in DDEV as on the servers; the same
-for every environment, so a rule for production only takes a condition on
-the host name:
+deploy before it connects anywhere, as it would do nothing, and so does a
+link there, of which the servers would read the target's name. Drupal's
+own `.htaccess`, in the web root that serves Drupal, is Composer's to
+write ([Files for Composer](#files-for-composer)).
+
+## Files for Composer
+
+What Composer's plugins read sits in the folder `assets/` at the project's
+root, in a folder for each plugin: `assets/scaffold/` for Composer's
+scaffold (`drupal/core-composer-scaffold`), which writes Drupal's web root
+on every `composer install`, in DDEV as on the servers, and
+`assets/patches/` for the patches that `cweagans/composer-patches` applies,
+which the deploy does not read. Nothing in `web/sites/default` is tracked:
+its files come from `assets/scaffold/`, the same for every environment,
+and the project's `.gitignore` ignores the folder (`/web/sites/default/*`),
+so the scaffold adds no `.gitignore` of its own there.
+
+| File in `assets/scaffold/` | Written to | Content |
+|---|---|---|
+| `prepend.htaccess` | Before core's `.htaccess` in the web root | Rules before core's |
+| `append.htaccess` | After core's `.htaccess` | Rules after core's |
+| `append.robots.txt` | After core's `robots.txt` | Lines after core's. Where the project is decoupled, crawlers get the app's `/robots.txt` instead. |
+| `settings.php` | `web/sites/default/settings.php` | It requires core's `default.settings.php`, then loads and lists the files below in the order below. |
+| `settings.project.php` | `web/sites/default/`, as each file below | The settings of every environment. |
+| `settings.<environment>.php` | | On a server, the settings of its environment (`production`, `staging`, `integration`). |
+| `settings.local.php` | | In DDEV, the settings of `local`, after DDEV's own `settings.ddev.php`, so they can override DDEV's defaults. It requires core's `web/sites/example.settings.local.php`, which lists core's `web/sites/development.services.yml`, then lists `local.services.yml`. |
+| `project.services.yml` | | The services settings of every environment. |
+| `<environment>.services.yml` | | The services settings of that environment, on top of `project.services.yml`. |
+| `local.services.yml` | | What local development adds to core's `development.services.yml`: Twig's debugging (`twig.config` with `debug: true`, `auto_reload: true` and `cache: false`). |
+
+`composer.json` maps each file to the place its name says, as the scaffold
+takes no wildcards:
 
 ```json
 "extra": {
   "drupal-scaffold": {
     "file-mapping": {
       "[web-root]/.htaccess": {
-        "prepend": "deploy/apache/prepend.htaccess",
-        "append": "deploy/apache/append.htaccess"
+        "prepend": "assets/scaffold/prepend.htaccess",
+        "append": "assets/scaffold/append.htaccess"
       },
-      "[web-root]/robots.txt": { "append": "deploy/apache/append.robots.txt" }
+      "[web-root]/robots.txt": { "append": "assets/scaffold/append.robots.txt" },
+      "[web-root]/sites/default/settings.php": "assets/scaffold/settings.php",
+      "[web-root]/sites/default/settings.project.php": "assets/scaffold/settings.project.php",
+      "[web-root]/sites/default/settings.staging.php": "assets/scaffold/settings.staging.php",
+      "[web-root]/sites/default/settings.production.php": "assets/scaffold/settings.production.php",
+      "[web-root]/sites/default/settings.local.php": "assets/scaffold/settings.local.php",
+      "[web-root]/sites/default/local.services.yml": "assets/scaffold/local.services.yml"
     }
   }
 }
 ```
 
-What Drupal reads stays with Drupal: the configuration in `config/sync`,
-and its settings either tracked in `web/sites/default` or, as in
-selectron, in `settings/`, from which Composer's scaffold writes
-`settings.php`. Drupal picks the files of its environment by
-`DRUPAL_ENVIRONMENT`: on a server the environment's name in `deploy.yml`,
-in DDEV `local`. `settings.php` loads `settings.project.php`, then on a
-server `settings.<environment>.php`, in DDEV `settings.ddev.php` and
-`settings.local.php`; the services files (YAML in
-`$settings['container_yamls']`) follow in the same order:
-`project.services.yml`, then the environment's (in DDEV core's
+A project has only the files it needs. Before it connects anywhere, the
+deploy stops on a tracked file in `web/sites/default`, on a commit without
+`assets/scaffold/settings.php` or the `settings.<environment>.php` of the
+environment it goes to, on a file of `assets/scaffold/` that
+`composer.json` does not map (one of the names above: not to its place),
+which would do nothing, on one of the names above mapped with
+`"overwrite": false`, which would leave an older file in the web root,
+and on a mapping to a file of `assets/` or `deploy/` that the commit
+lacks, which would stop `composer install` on each server. The scaffold is the same for every environment, so a rule
+for production only takes a condition on the host name.
+
+Drupal picks the files of its environment by `DRUPAL_ENVIRONMENT`: on a
+server the environment's name in `deploy.yml`, in DDEV `local`.
+`settings.php` loads `settings.project.php`, then on a server
+`settings.<environment>.php`, in DDEV `settings.ddev.php` and
+`settings.local.php`; a missing name, or one without a file, stops Drupal.
+The services files (YAML in `$settings['container_yamls']`) follow in the
+same order: `project.services.yml`, then the environment's (in DDEV core's
 `development.services.yml` and `local.services.yml`). A services file is
 there only where something differs from core's defaults; core skips a
-listed one that does not exist. In selectron's model:
-
-| File | Content |
-|---|---|
-| `settings/assets/settings.php` | Written to `web/sites/default/settings.php` by Composer's scaffold on every `composer install` (`"[web-root]/sites/default/settings.php": "settings/assets/settings.php"` in `extra.drupal-scaffold.file-mapping`): not tracked there. It requires core's `default.settings.php` first, then loads and lists the files below in the order above. |
-| `settings/settings.project.php` | The settings of every environment. |
-| `settings/project.services.yml` | The services settings of every environment. |
-| `settings/settings.<environment>.php` | On a server, the settings of its environment (`production`, `staging`, `integration`). The deploy stops before it connects anywhere when the commit lacks the file of the environment it goes to; `settings.php` stops Drupal on a missing name, or one without a file. |
-| `settings/<environment>.services.yml` | The services settings of that environment, on top of `project.services.yml`. |
-| `settings/settings.local.php` | In DDEV, the settings of `local`, tracked, after DDEV's own `web/sites/default/settings.ddev.php`, so they can override DDEV's defaults. It lists core's `web/sites/development.services.yml`, then `settings/local.services.yml`. |
-| `settings/local.services.yml` | What local development adds to core's `development.services.yml`: Twig's debugging (`twig.config` with `debug: true`, `auto_reload: true` and `cache: false`). |
-| `web/sites/default/default.services.yml`, `web/sites/development.services.yml` | Core's, written by Composer's scaffold unchanged: not tracked. |
+listed one that does not exist. Every server gets every file, and reads
+only its environment's: the deploy stops unless `DRUPAL_ENVIRONMENT` names
+the environment it goes to.
 
 Drupal replaces a whole parameter with each services file, so a file
 copies each parameter it changes whole, from the current
 `default.services.yml`. The project keeps no `services.yml` of its own
 and no file of one developer's own: their switches for Twig and the render
-caches are on Drupal's Development settings page, and with the settings in
-`settings/`, a `settings.local.php` in `web/sites/default`, as Drupal's
-documentation has it, is not loaded. Where a project tracks `settings.php`
-in `web/sites/default`, the same names lie beside it, `settings.local.php`
-tracked as well. The deploy checks
+caches are on Drupal's Development settings page. The deploy checks
 before any change that the services files of the environment parse, and
-has nothing else to do for them: they come with the commit, and `drush
-deploy` rebuilds the container.
+has nothing else to do for them: `composer install` writes them, and
+`drush deploy` rebuilds the container.
 
-DDEV's part, in `.ddev/config.yaml` (the `:` at the start keeps PHP's own
-folder):
+A change in `assets/scaffold/` reaches the web root with the next
+`composer install` or `composer drupal:scaffold` (`ddev composer
+drupal:scaffold`), which also overwrites a change made by hand in the
+web root. DDEV writes `web/sites/default/settings.ddev.php`, and
+adds a line that loads it to a `settings.php` that does not name it: keep
+the name in `assets/scaffold/settings.php`. DDEV's part, in
+`.ddev/config.yaml` (the `:` at the start keeps PHP's own folder):
 
 ```yaml
 web_environment:
@@ -441,7 +471,7 @@ before the project's workflow had the `rollback` input cannot be rolled
 back to this way. [From a machine](#run-it-from-a-machine), with
 `DEPLOY_ROLLBACK=1`, any commit that the checks before any change let
 through can, but one from before a change of the servers (such as the
-move of the settings to `settings/`) may not start there.
+move of the settings to `assets/scaffold/`) may not start there.
 
 On each Drupal website, a rollback is a deploy: maintenance mode, a dump,
 the checkout, `composer install`, `drush deploy`. The database stays as it
@@ -603,30 +633,32 @@ deploy workflows (`release-*.yml`, `deploy-ssh.yml`, `slack-notify.yml`,
 `version-check.yml`). What they did that this action does not:
 
 - `.htaccess` additions (such as `addOns/htaccess_pre.txt` and
-  `addOns/htaccess_post.txt`): into `deploy/apache/prepend.htaccess` and
-  `deploy/apache/append.htaccess`, mapped in `composer.json` ([Files for the
-  servers](#files-for-the-servers)), where they survive every `composer
+  `addOns/htaccess_post.txt`): into `assets/scaffold/prepend.htaccess` and
+  `assets/scaffold/append.htaccess`, mapped in `composer.json` ([Files for
+  Composer](#files-for-composer)), where they survive every `composer
   install`. A redirect for production only (such as one to `www`) cannot
   go there, since the scaffold is the same for every environment: write it
   with a condition on the host name, or set it at the hoster.
 - `web.config` removal: the scaffold maps `web.config` to `false`.
 - A `robots.txt` closed outside production, or one of the project's own:
   `robots.txt` comes from the scaffold, the same for every environment, with
-  the project's lines from `deploy/apache/append.robots.txt`. Keep crawlers
+  the project's lines from `assets/scaffold/append.robots.txt`. Keep crawlers
   off other environments with a password or a header at the hoster.
-- `settings.php` written on the server: the settings go into the commit
-  ([Files for the servers](#files-for-the-servers)), either into
-  `settings/`, from which the first deploy's `composer install` writes
-  `web/sites/default/settings.php` over the server's own, or tracked in
-  `web/sites/default`, where the server's own `settings.php` and
-  `settings.local.php` stop the first deploy: move them away right before
-  it (`chmod u+w web/sites/default` first). Before that deploy, give each
-  Drupal website `DRUPAL_ENVIRONMENT` with its environment's name in
-  `deploy.yml` and the secrets the server's files held, as environment
-  variables (the database from the hoster's, where it has them). With
-  `settings/`, remove the server's `settings.local.php` after that deploy
-  (`chmod u+w web/sites/default` first; the next deploy protects the
-  folder again).
+- Patches for Composer's patches plugin (often in `patches/`): into
+  `assets/patches/`, with their new paths in `composer.json` or
+  `patches.json`.
+- Settings written on the server or tracked in `web/sites/default` (such
+  as `settings.php`, `services.yml` or `settings.environment.php`): into
+  `assets/scaffold/`, mapped in `composer.json` ([Files for
+  Composer](#files-for-composer)), and out of git in `web/sites/default`.
+  The first deploy's checkout removes the files that were tracked there,
+  and its `composer install` writes the new ones over the server's own.
+  Before that deploy, give each Drupal website `DRUPAL_ENVIRONMENT` with
+  its environment's name in `deploy.yml` and the secrets the server's
+  files held, as environment variables (the database from the hoster's,
+  where it has them). After it, remove the other files of the site folder
+  that were written by hand (`chmod u+w web/sites/default` first; the next
+  deploy protects the folder again).
 - On OpsOne, settings in `~/cnf/php.ini` and rules in `~/cnf/waf.conf`:
   into `deploy/php/php.ini` and `deploy/modsecurity/waf.conf` (OpsOne's
   recommended rules too). The first deploy with them replaces both files and keeps a copy of
@@ -648,8 +680,8 @@ Check that the site runs without `require-dev` first, or set
 ## Development
 
 `bash test/dry-run.sh` checks config reading, the decoupled detection, the
-tag rule, the files of `deploy/` and the values for the servers without
-connecting anywhere.
+tag rule, the files of `deploy/` and `assets/scaffold/`, Drupal's settings
+and the values for the servers without connecting anywhere.
 `bash test/crontab.sh` checks the cron jobs step with a stand-in `crontab`,
 and runs the written jobs as cron does. `bash test/server.sh` checks the
 check of `DRUPAL_ENVIRONMENT`, the mark of the routing `.htaccess`, the

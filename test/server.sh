@@ -568,13 +568,13 @@ chmod -R u+w "$HOME/web"
 rm -rf "$HOME/web"
 
 # The services files that Drupal reads in the environment (staging in
-# run()): project.services.yml and staging.services.yml, in settings/ or in
-# a site folder.
+# run()): project.services.yml and staging.services.yml in assets/scaffold/.
 services="$work/services"
 git init -q "$services"
-for file in settings/project.services.yml settings/staging.services.yml settings/production.services.yml \
-  settings/local.services.yml settings/sub/project.services.yml web/sites/default/staging.services.yml \
-  web/sites/default/more/staging.services.yml web/sites/staging.services.yml web/project.services.yml; do
+for file in assets/scaffold/project.services.yml assets/scaffold/staging.services.yml \
+  assets/scaffold/production.services.yml assets/scaffold/local.services.yml \
+  assets/scaffold/sub/staging.services.yml assets/staging.services.yml settings/staging.services.yml \
+  web/sites/default/staging.services.yml; do
   mkdir -p "$services/$(dirname "$file")"
   printf 'parameters: {}\n' >"$services/$file"
 done
@@ -585,10 +585,9 @@ in_services() {
 }
 listed=$(in_services listed)
 out=$(sha=$listed run "cd '$services'; DEPLOY_DOCROOT=web; services_files")
-expect "services: the project's file" "$out" '^settings/project\.services\.yml$'
-expect "services: the environment's file" "$out" '^settings/staging\.services\.yml$'
-expect "services: the environment's file in a site folder" "$out" '^web/sites/default/staging\.services\.yml$'
-expect_not "services: no other environment's file" "$out" 'production|local|/more/|^web/sites/staging|^web/project|/sub/'
+expect "services: the project's file" "$out" '^assets/scaffold/project\.services\.yml$'
+expect "services: the environment's file" "$out" '^assets/scaffold/staging\.services\.yml$'
+expect_not "services: no other environment's file, nor one outside assets/scaffold/" "$out" 'production|local|/sub/|^assets/staging|^settings/|^web/'
 out=$(sha=$listed run "cd '$services'; DEPLOY_DOCROOT=web; check_services_files")
 expect "services: without Symfony YAML in the checkout, not checked" "$out" 'The services files are not checked: the checkout has no Symfony YAML yet\.'
 expect "services: without Symfony YAML in the checkout, the deploy goes on" "$out" '^exit 0$'
@@ -609,44 +608,44 @@ if command -v php >/dev/null 2>&1 && command -v composer >/dev/null 2>&1 &&
     printf '{"packages": [{"name": "drupal/core", "version": "%s"}]}\n' "$1" >"$services/composer.lock"
   }
   services_lock 11.4.6
-  printf 'parameters:\n  twig.config:\n    debug: false\n    auto_reload: null\n    cache: true\nservices:\n  example:\n    class: \\Drupal\\example\\Example\n' >"$services/settings/project.services.yml"
-  printf '# Nothing differs yet.\n' >"$services/settings/staging.services.yml"
-  printf 'parameters:\n  broken: [\n' >"$services/settings/production.services.yml"
+  printf 'parameters:\n  twig.config:\n    debug: false\n    auto_reload: null\n    cache: true\nservices:\n  example:\n    class: \\Drupal\\example\\Example\n' >"$services/assets/scaffold/project.services.yml"
+  printf '# Nothing differs yet.\n' >"$services/assets/scaffold/staging.services.yml"
+  printf 'parameters:\n  broken: [\n' >"$services/assets/scaffold/production.services.yml"
   out=$(services_check "$(in_services good)")
-  expect "services: good files parse" "$out" '^The services files parse: settings/project\.services\.yml settings/staging\.services\.yml web/sites/default/staging\.services\.yml\.$'
+  expect "services: good files parse" "$out" '^The services files parse: assets/scaffold/project\.services\.yml assets/scaffold/staging\.services\.yml\.$'
   expect "services: another environment's file is not read" "$out" '^exit 0$'
-  printf 'parameters:\n  a: 1\nparameters:\n  b: 2\n' >"$services/settings/staging.services.yml"
+  printf 'parameters:\n  a: 1\nparameters:\n  b: 2\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services repeated)")
-  expect "services: a repeated key is named" "$out" '^settings/staging\.services\.yml: Duplicate key "parameters"'
+  expect "services: a repeated key is named" "$out" '^assets/scaffold/staging\.services\.yml: Duplicate key "parameters"'
   expect "services: a repeated key stops" "$out" '^::error::A services file of [0-9a-f]{7} does not parse as Drupal reads it \(above\)'
-  printf 'twig.config:\n  debug: true\n' >"$services/settings/staging.services.yml"
+  printf 'twig.config:\n  debug: true\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services top)")
-  expect "services: a parameter without parameters stops" "$out" '^settings/staging\.services\.yml: Drupal takes only parameters and services at the top, not twig\.config\.$'
-  printf 'parameters: debug\n' >"$services/settings/staging.services.yml"
+  expect "services: a parameter without parameters stops" "$out" '^assets/scaffold/staging\.services\.yml: Drupal takes only parameters and services at the top, not twig\.config\.$'
+  printf 'parameters: debug\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services scalar)")
-  expect "services: parameters that are no map stop" "$out" '^settings/staging\.services\.yml: parameters holds no map\.$'
-  printf 'parameters:\n\ttwig.config: {}\n' >"$services/settings/staging.services.yml"
+  expect "services: parameters that are no map stop" "$out" '^assets/scaffold/staging\.services\.yml: parameters holds no map\.$'
+  printf 'parameters:\n\ttwig.config: {}\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services tab)")
-  expect "services: a tab stops" "$out" '^settings/staging\.services\.yml: .*'
+  expect "services: a tab stops" "$out" '^assets/scaffold/staging\.services\.yml: .*'
   expect "services: a tab stops the deploy" "$out" '^exit 1$'
-  printf 'debug\n' >"$services/settings/staging.services.yml"
+  printf 'debug\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services text)")
-  expect "services: text alone stops" "$out" '^settings/staging\.services\.yml: it holds no map of parameters and services\.$'
-  printf 'parameters:\n  mode: !php/const PHP_INT_MAX\n  other: !php/const \\Drupal\\example\\Example::MODE\n' >"$services/settings/staging.services.yml"
+  expect "services: text alone stops" "$out" '^assets/scaffold/staging\.services\.yml: it holds no map of parameters and services\.$'
+  printf 'parameters:\n  mode: !php/const PHP_INT_MAX\n  other: !php/const \\Drupal\\example\\Example::MODE\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services constant)")
-  expect "services: before Drupal 11.5, a constant stops" "$out" '^settings/staging\.services\.yml: .*PARSE_CONSTANT'
+  expect "services: before Drupal 11.5, a constant stops" "$out" '^assets/scaffold/staging\.services\.yml: .*PARSE_CONSTANT'
   services_lock 11.5.0
   out=$(services_check "$(in_services constant-11.5)")
-  expect "services: from Drupal 11.5, a constant whose class is not here is left" "$out" '^settings/staging\.services\.yml: not checked from its constant on, whose class is not loaded here\.$'
+  expect "services: from Drupal 11.5, a constant whose class is not here is left" "$out" '^assets/scaffold/staging\.services\.yml: not checked from its constant on, whose class is not loaded here\.$'
   expect "services: from Drupal 11.5, constants pass" "$out" '^exit 0$'
-  printf 'parameters:\n  object: !php/object O:8:"stdClass":0:{}\n' >"$services/settings/staging.services.yml"
+  printf 'parameters:\n  object: !php/object O:8:"stdClass":0:{}\n' >"$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services object)")
   expect "services: an object stops" "$out" '^exit 1$'
-  rm "$services/settings/staging.services.yml"
-  ln -s project.services.yml "$services/settings/staging.services.yml"
+  rm "$services/assets/scaffold/staging.services.yml"
+  ln -s project.services.yml "$services/assets/scaffold/staging.services.yml"
   out=$(services_check "$(in_services link)")
-  expect "services: a link is left out" "$out" '^The services files parse: settings/project\.services\.yml web/sites/default/staging\.services\.yml\.$'
-  rm "$services/settings/staging.services.yml"
+  expect "services: a link is left out" "$out" '^The services files parse: assets/scaffold/project\.services\.yml\.$'
+  rm "$services/assets/scaffold/staging.services.yml"
   rm -rf "$services/vendor" "$services/.gitignore"
 else
   echo "Skipped the services files' parse: no PHP, or Composer could not fetch symfony/yaml."

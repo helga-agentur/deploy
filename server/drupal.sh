@@ -25,10 +25,10 @@ drush() {
 
 # Drupal's status report write-protects each site folder (a folder of
 # sites/ with a settings.php) and in it settings.php, settings.local.php and
-# services.yml. git and Composer (whose scaffold writes settings.php) write
-# there during a deploy, so the deploy lifts the protection for that time,
-# like "chmod u+w" before and "chmod a-w" after, and sets it again also when
-# it stops with an error. $1 is u+w or a-w.
+# services.yml. Composer's scaffold writes the site folder's files from
+# assets/scaffold/ during a deploy, so the deploy lifts the protection for
+# that time, like "chmod u+w" before and "chmod a-w" after, and sets it
+# again also when it stops with an error. $1 is u+w or a-w.
 site_permissions() {
   local sites="$HOME/$DEPLOY_PATH/$DEPLOY_DOCROOT/sites" folder file
   for folder in "$sites"/*/; do
@@ -761,16 +761,13 @@ check_server_files() {
 }
 
 # The services files of the commit that Drupal reads in this environment
-# (see the README): project.services.yml and <environment>.services.yml, in
-# settings/ or beside a tracked settings.php in a site folder. A link is
-# left out: git keeps its target's name, not the file.
+# (see the README): project.services.yml and <environment>.services.yml in
+# assets/scaffold/, which Composer's scaffold writes into the site folder.
+# A link is left out: git keeps its target's name, not the file.
 services_files() {
-  git -c core.quotePath=false ls-tree -r "$DEPLOY_SHA" -- settings/ "$DEPLOY_DOCROOT/sites/" 2>/dev/null |
-    awk -F'\t' -v docroot="$DEPLOY_DOCROOT/sites/" -v env="$DEPLOY_ENVIRONMENT.services.yml" '
-      index($1, "120000 ") == 1 { next }
-      { path = $2; name = path; sub(/.*\//, "", name); dir = substr(path, 1, length(path) - length(name) - 1) }
-      name != "project.services.yml" && name != env { next }
-      dir == "settings" || (index(dir, docroot) == 1 && index(substr(dir, length(docroot) + 1), "/") == 0) { print path }'
+  git -c core.quotePath=false ls-tree "$DEPLOY_SHA" -- assets/scaffold/project.services.yml \
+    "assets/scaffold/$DEPLOY_ENVIRONMENT.services.yml" 2>/dev/null |
+    awk -F'\t' 'index($1, "120000 ") != 1 { print $2 }'
 }
 
 # Fails before any change when a services file of this environment would

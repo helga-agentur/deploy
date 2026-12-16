@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks bin/deploy without servers: config reading, the decoupled detection,
-# the tag rule, the files of deploy/ and the settings of the environment, and
-# the values sent to the servers, all in dry-run mode.
+# the tag rule, the files of deploy/ and assets/scaffold/ and Drupal's
+# settings of the environment, and the values sent to the servers, all in
+# dry-run mode.
 # Run: bash test/dry-run.sh
 
 set -euo pipefail
@@ -21,25 +22,34 @@ failed=0
 ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/key_a" && key_a=$(cut -d' ' -f2 "$work/key_a.pub")
 ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/key_b" && key_b=$(cut -d' ' -f2 "$work/key_b.pub")
 
-# A composer.lock that belongs to the fixtures' composer.json (its
-# content-hash), with the packages given as JSON.
-lock_file() {
-  printf '{"content-hash": "278760b3bec1b64af55cd1a18f958556", "packages": [%s], "packages-dev": []}\n' "${1:-}"
-}
-
 # Writes the composer.lock of the folder $1 for its composer.json, with
 # Composer's content-hash: the md5 of the keys that Composer compares, the
-# top ones sorted, as PHP's json_encode writes them.
+# top ones sorted, as PHP's json_encode writes them. $2: its packages, as
+# JSON.
 lock_for() {
   local hash
   hash=$(jq -cj '{name, version, require, "require-dev", conflict, replace, provide, "minimum-stability",
       "prefer-stable", repositories, extra} | with_entries(select(.value != null)) | to_entries | sort_by(.key) | from_entries' \
     "$1/composer.json" | sed 's#/#\\/#g' | { md5sum 2>/dev/null || md5; } | cut -d' ' -f1)
-  printf '{"content-hash": "%s", "packages": [], "packages-dev": []}\n' "$hash" >"$1/composer.lock"
+  printf '{"content-hash": "%s", "packages": [%s], "packages-dev": []}\n' "$hash" "${2:-}" >"$1/composer.lock"
 }
 
-# A project folder with deploy.yml from the given text, a theme folder and
-# the files a decoupled project and links need.
+# Writes composer.json of the folder $1, in which Composer's scaffold maps
+# each settings and services file of assets/scaffold/ into the site folder
+# ($2: more of the mapping, as JSON), and its composer.lock ($3: its
+# packages, as JSON).
+compose() {
+  local more=${2:-}
+  [ -n "$more" ] || more='{}'
+  (cd "$1" && find assets/scaffold -maxdepth 1 -type f \( -name 'settings*.php' -o -name '*.services.yml' \) 2>/dev/null | LC_ALL=C sort) |
+    jq -Rn --argjson more "$more" '[inputs | {key: ("[web-root]/sites/default/" + ltrimstr("assets/scaffold/")), value: .}]
+      | from_entries + $more | {name: "example/site", extra: {"drupal-scaffold": {"file-mapping": .}}}' >"$1/composer.json"
+  lock_for "$1" "${3:-}"
+}
+
+# A project folder with deploy.yml from the given text, Drupal's settings
+# for each of its environments, a theme folder and the files a decoupled
+# project and links need.
 project() {
   local dir="$work/$1"
   mkdir -p "$dir/web/themes/custom/x" "$dir/deploy/apache-decoupled" "$dir/deploy/php" "$dir/files"
@@ -48,8 +58,15 @@ project() {
   echo '{}' >"$dir/web/themes/custom/x/package-lock.json"
   local text=${2//ssh-ed25519 AAAA/ssh-ed25519 $key_a}
   printf '%s\n' "${text//ssh-ed25519 BBBB/ssh-ed25519 $key_b}" >"$dir/deploy.yml"
-  echo '{"name": "example/site"}' >"$dir/composer.json"
-  lock_file >"$dir/composer.lock"
+  # Drupal's settings for each environment of deploy.yml.
+  mkdir -p "$dir/assets/scaffold"
+  echo '<?php' >"$dir/assets/scaffold/settings.php"
+  awk '/^environments:/ { in_list = 1; next } /^[^ ]/ { in_list = 0 }
+    in_list && match($0, /^  [A-Za-z0-9._-]+:/) { print substr($0, 3, RLENGTH - 3) }' <<<"$2" |
+    while IFS= read -r name; do
+      echo '<?php' >"$dir/assets/scaffold/settings.$name.php"
+    done
+  compose "$dir"
   echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/deploy/apache-decoupled/routing.htaccess"
   echo 'max_input_vars = 4000' >"$dir/deploy/php/php.ini"
   if grep -q '^decoupled: true' <<<"$2"; then
@@ -109,16 +126,31 @@ out=$(run "$plain" staging branch main)
 plain_out=$out
 expect "plain: not decoupled" "$out" '^Decoupled: no\.$'
 
-# Settings in settings/, from which Composer's scaffold writes settings.php:
-# the environment's file has to be in the commit.
-mkdir -p "$plain/settings/assets" && touch "$plain/settings/assets/settings.php" "$plain/settings/settings.production.php"
+# Drupal's settings come from assets/scaffold/, mapped into the site folder:
+# settings.php and the environment's file have to be in the commit, and
+# nothing in web/sites/default may be tracked.
+mv "$plain/assets/scaffold/settings.staging.php" "$work/settings.staging.php"
 out=$(run "$plain" staging branch main)
-expect "settings: the environment's file is required" "$out" 'settings/settings\.staging\.php is not in the commit, and Drupal picks the settings of staging from it'
-touch "$plain/settings/settings.staging.php"
+expect "settings: the environment's file is required" "$out" '^::error::assets/scaffold/settings\.staging\.php is not in the commit, and Drupal picks the settings of staging from it'
+mv "$work/settings.staging.php" "$plain/assets/scaffold/settings.staging.php"
+mv "$plain/assets/scaffold/settings.php" "$work/settings.php"
 out=$(run "$plain" staging branch main)
-expect_not "settings: with the environment's file it passes" "$out" 'settings/settings\.staging\.php is not in the commit'
-expect "settings: with the environment's file the dry run ends" "$out" '^Decoupled: no\.$'
-rm -r "$plain/settings"
+expect "settings: settings.php is required" "$out" '^::error::assets/scaffold/settings\.php is not in the commit'
+mv "$work/settings.php" "$plain/assets/scaffold/settings.php"
+mkdir -p "$plain/web/sites/default"
+echo '<?php' >"$plain/web/sites/default/settings.environment.php"
+out=$(run "$plain" staging branch main)
+expect "settings: a file in the site folder is refused" "$out" '^::error::web/sites/default/settings\.environment\.php is tracked, and nothing in web/sites/default may be'
+rm -r "$plain/web/sites"
+echo 'parameters: {}' >"$plain/assets/scaffold/project.services.yml"
+out=$(run "$plain" staging branch main)
+expect "settings: an unmapped services file is refused" "$out" "^::error::Composer's scaffold writes assets/scaffold/project\\.services\\.yml into Drupal's web root only where composer\\.json maps it, and it does not: add \"\\[web-root\\]/sites/default/project\\.services\\.yml\": \"assets/scaffold/project\\.services\\.yml\" to extra\\.drupal-scaffold\\.file-mapping\\.$"
+compose "$plain"
+out=$(run "$plain" staging branch main)
+expect_not "settings: a mapped services file passes" "$out" '::error::'
+expect "settings: with every file the dry run ends" "$out" '^Decoupled: no\.$'
+rm "$plain/assets/scaffold/project.services.yml"
+compose "$plain"
 out=$plain_out
 expect "plain: both websites" "$out" '== one-staging@h: drupal'
 expect "plain: second website" "$out" '== two-staging@h: drupal'
@@ -162,7 +194,7 @@ environments:
 mkdir -p "$decoupled/nextjs"
 echo '{"scripts": {"build": "next build"}}' >"$decoupled/nextjs/package.json"
 echo '{}' >"$decoupled/nextjs/package-lock.json"
-lock_file '{"name": "helga-agentur/turbo-next", "version": "1.0.0", "type": "library"}' >"$decoupled/composer.lock"
+lock_for "$decoupled" '{"name": "helga-agentur/turbo-next", "version": "1.0.0", "type": "library"}'
 
 out=$(run "$decoupled" integration tag v0.1.0-beta.2)
 expect "decoupled: found" "$out" '^Decoupled: yes, app in nextjs/\.$'
@@ -180,7 +212,7 @@ out=$(run "$decoupled" integration tag v0.1.0)
 expect "decoupled: switched off in config" "$out" '^Decoupled: no\.$'
 expect_not "decoupled off: no app deploy" "$out" ': app$'
 
-lock_file >"$decoupled/composer.lock"
+lock_for "$decoupled"
 sed -i.bak 's/^decoupled: false$/decoupled: auto/' "$decoupled/deploy.yml"
 out=$(run "$decoupled" integration tag v0.1.0)
 expect "auto: app websites without the framework in composer.lock are refused" "$out" 'integration in deploy.yml lists app websites, but the project does not look decoupled'
@@ -409,10 +441,12 @@ local_run=$(project local-run '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
   staging:
+    drupal: [ { host: h, user: d } ]
+  production:
     drupal: [ { host: h, user: d } ]')
 git -C "$local_run" init -q
 echo '<?php' >"$local_run/web/index.php"
-git -C "$local_run" add web/index.php composer.json composer.lock
+git -C "$local_run" add web/index.php assets composer.json composer.lock
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m one
 git -C "$local_run" remote add origin https://x-access-token:ghp_secret@github.com/acme/site.git
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=staging bash "$package_dir/bin/deploy" 2>&1) || true)
@@ -554,7 +588,7 @@ git -C "$local_run" add deploy/crontab
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m crontab
 git -C "$local_run" tag v1.2.5
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
-expect "deploy files: a committed file that nothing reads is refused" "$out" '^::error::Nothing reads deploy/crontab: the files of deploy/ are apache/prepend\.htaccess, apache/append\.htaccess, apache/append\.robots\.txt, apache-decoupled/routing\.htaccess, cron/crontab, modsecurity/waf\.conf and php/php\.ini, each in the folder of its program'
+expect "deploy files: a committed file that nothing reads is refused" "$out" '^::error::Nothing reads deploy/crontab: the files of deploy/ are apache-decoupled/routing\.htaccess, cron/crontab, modsecurity/waf\.conf and php/php\.ini, each in the folder of its program'
 git -C "$local_run" mv deploy/crontab deploy/cron/crontab
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m cron
 git -C "$local_run" tag v1.2.6
@@ -568,41 +602,125 @@ git -C "$local_run" tag v1.2.7
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
 expect "deploy files: a link in the commit is refused" "$out" '^::error::deploy/cron/crontab is a link in the commit, and the servers would read its target.s name'
 
-# The files of deploy/apache/ are Composer's scaffold's, which reads them
+# Drupal's settings are read from the commit: a tracked file in the site
+# folder is refused, an ignored one is not, and a settings file only on
+# disk does not count.
+git -C "$local_run" rm -q deploy/cron/crontab
+mkdir -p "$local_run/web/sites/default"
+echo '<?php' >"$local_run/web/sites/default/settings.environment.php"
+git -C "$local_run" add web/sites/default/settings.environment.php
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m tracked
+git -C "$local_run" tag v1.2.8
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "settings: a file tracked in the site folder is refused" "$out" '^::error::web/sites/default/settings\.environment\.php is tracked, and nothing in web/sites/default may be'
+git -C "$local_run" rm -q --cached web/sites/default/settings.environment.php
+printf '/web/sites/default/*\n' >"$local_run/.gitignore"
+echo '<?php' >"$local_run/web/sites/default/settings.php"
+git -C "$local_run" add .gitignore
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m ignored
+git -C "$local_run" tag v1.2.9
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect_not "settings: ignored files in the site folder pass" "$out" '::error::'
+expect "settings: with ignored files the dry run ends" "$out" '^Would check d@h'
+git -C "$local_run" rm -q --cached assets/scaffold/settings.production.php
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m 'not committed'
+git -C "$local_run" tag v1.2.10
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "settings: the environment's file only on disk is refused" "$out" '^::error::assets/scaffold/settings\.production\.php is not in the commit'
+git -C "$local_run" add assets/scaffold/settings.production.php
+rm -r "$local_run/web/sites/default"
+ln -s ../../files "$local_run/web/sites/default"
+git -C "$local_run" add web/sites/default
+git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m 'site folder link'
+git -C "$local_run" tag v1.2.11
+out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
+expect "settings: a site folder that is a link is refused" "$out" '^::error::web/sites/default is no folder in the commit'
+
+# Without the commit, a file on disk counts unless git ignores it.
+on_disk=$(project on-disk '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  staging:
+    drupal: [ { host: h, user: d } ]')
+git -C "$on_disk" init -q
+mkdir -p "$on_disk/web/sites/default"
+echo '<?php' >"$on_disk/web/sites/default/settings.php"
+out=$(run "$on_disk" staging branch main)
+expect "settings: from disk, a file in the site folder is refused" "$out" '^::error::web/sites/default/settings\.php is tracked'
+printf '/web/sites/default/*\n' >"$on_disk/.gitignore"
+out=$(run "$on_disk" staging branch main)
+expect_not "settings: from disk, an ignored file in the site folder passes" "$out" '::error::'
+
+# The files of assets/scaffold/ are Composer's scaffold's, which reads them
 # only where composer.json maps them where their names say.
 scaffold=$(project scaffold '
 known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
   staging:
     drupal: [ { host: h, user: d } ]')
-mkdir -p "$scaffold/deploy/apache"
-echo 'Options -Indexes' >"$scaffold/deploy/apache/prepend.htaccess"
-echo 'Header set X-Test 1' >"$scaffold/deploy/apache/append.htaccess"
-echo 'Disallow: /search' >"$scaffold/deploy/apache/append.robots.txt"
+echo 'Options -Indexes' >"$scaffold/assets/scaffold/prepend.htaccess"
+echo 'Header set X-Test 1' >"$scaffold/assets/scaffold/append.htaccess"
+echo 'Disallow: /search' >"$scaffold/assets/scaffold/append.robots.txt"
 out=$(run "$scaffold" staging branch main)
-expect "scaffold: an unmapped file is refused" "$out" "^::error::Composer's scaffold reads deploy/apache/append\.htaccess only where composer\.json maps it, and it does not: add \"append\": \"deploy/apache/append\.htaccess\" to \"\[web-root\]/\.htaccess\" in extra\.drupal-scaffold\.file-mapping\.$"
+expect "scaffold: an unmapped file is refused" "$out" "^::error::Composer's scaffold reads assets/scaffold/append\.htaccess only where composer\.json maps it, and it does not: add \"append\": \"assets/scaffold/append\.htaccess\" to \"\[web-root\]/\.htaccess\" in extra\.drupal-scaffold\.file-mapping\.$"
 scaffold_map() {
-  printf '{"name": "example/site", "extra": {"drupal-scaffold": {"file-mapping": %s}}}\n' "$1" >"$scaffold/composer.json"
-  lock_for "$scaffold"
+  compose "$scaffold" "$1"
 }
-scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/prepend.htaccess", "append": "deploy/apache/append.htaccess"}, "[web-root]/robots.txt": {"append": "./deploy/apache/append.robots.txt"}}'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "./assets/scaffold/append.robots.txt"}}'
 out=$(run "$scaffold" staging branch main)
 expect_not "scaffold: mapped files pass" "$out" '::error::'
 expect "scaffold: the dry run ends" "$out" '^Would check d@h'
-scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/append.htaccess", "append": "deploy/apache/prepend.htaccess"}, "[web-root]/robots.txt": {"append": "deploy/apache/append.robots.txt"}}'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/append.htaccess", "append": "assets/scaffold/prepend.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}}'
 out=$(run "$scaffold" staging branch main)
-expect "scaffold: a file mapped against its name is refused" "$out" 'add "append": "deploy/apache/append\.htaccess" to "\[web-root\]/\.htaccess"'
-scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/prepend.htaccess", "append": "deploy/apache/append.htaccess"}, "[web-root]/robots.txt": "deploy/apache/append.robots.txt"}'
+expect "scaffold: a file mapped against its name is refused" "$out" 'add "append": "assets/scaffold/append\.htaccess" to "\[web-root\]/\.htaccess"'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": "assets/scaffold/append.robots.txt"}'
 out=$(run "$scaffold" staging branch main)
-expect "scaffold: robots.txt replaced, not appended, is refused" "$out" 'add "append": "deploy/apache/append\.robots\.txt" to "\[web-root\]/robots\.txt"'
-scaffold_map '{"[web-root]/.htaccess": {"prepend": "deploy/apache/prepend.htaccess", "append": "deploy/apache/append.htaccess"}, "[web-root]/robots.txt": {"append": "deploy/apache/append.robots.txt"}}'
-rm "$scaffold/deploy/apache/append.robots.txt"
+expect "scaffold: robots.txt replaced, not appended, is refused" "$out" 'add "append": "assets/scaffold/append\.robots\.txt" to "\[web-root\]/robots\.txt"'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/sites/default/settings.php": "assets/scaffold/settings.staging.php"}'
 out=$(run "$scaffold" staging branch main)
-expect "scaffold: a mapped file that the commit lacks is refused" "$out" '^::error::composer\.json maps deploy/apache/append\.robots\.txt in extra\.drupal-scaffold\.file-mapping, and the commit lacks it'
-ln -s ../php/php.ini "$scaffold/deploy/apache/append.robots.txt"
+expect "scaffold: a settings file mapped to another's place is refused" "$out" 'add "\[web-root\]/sites/default/settings\.php": "assets/scaffold/settings\.php" to extra\.drupal-scaffold\.file-mapping'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/sites/default/settings.php": {"path": "assets/scaffold/settings.php", "overwrite": true}}'
 out=$(run "$scaffold" staging branch main)
-expect "deploy files: a link is refused" "$out" '^::error::deploy/apache/append\.robots\.txt is a link in the commit'
-rm "$scaffold/deploy/apache/append.robots.txt"
+expect_not "scaffold: a settings file mapped with path passes" "$out" '::error::'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/sites/default/settings.php": {"path": "./assets/scaffold/settings.php", "overwrite": false}}'
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a settings file written only once is refused" "$out" '^::error::composer\.json maps assets/scaffold/settings\.php with "overwrite": false'
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/sites/default/settings.php": false}'
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a settings file mapped to false is refused" "$out" 'add "\[web-root\]/sites/default/settings\.php": "assets/scaffold/settings\.php"'
+mkdir -p "$scaffold/assets/scaffold/sub"
+echo 'parameters: {}' >"$scaffold/assets/scaffold/sub/extra.services.yml"
+echo 'parameters: {}' >"$scaffold/assets/scaffold/my site.services.yml"
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}}'
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a file in a folder there needs a mapping" "$out" "^::error::Composer's scaffold reads assets/scaffold/sub/extra\.services\.yml only where composer\.json maps it, and it does not: map it"
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/modules/extra.services.yml": "assets/scaffold/sub/extra.services.yml"}'
+out=$(run "$scaffold" staging branch main)
+expect_not "scaffold: a file in a folder there, mapped anywhere, and a name with a space, mapped to its place, pass" "$out" '::error::'
+rm -r "$scaffold/assets/scaffold/sub" "$scaffold/assets/scaffold/my site.services.yml"
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/php.ini": "deploy/php/missing.ini"}'
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a mapped file of deploy/ that the commit lacks is refused" "$out" '^::error::composer\.json maps deploy/php/missing\.ini in extra\.drupal-scaffold\.file-mapping, and the commit lacks it'
+echo 'User-agent: *' >"$scaffold/assets/scaffold/humans.txt"
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: another unmapped file is refused" "$out" "^::error::Composer's scaffold reads assets/scaffold/humans\.txt only where composer\.json maps it, and it does not: map it in extra\.drupal-scaffold\.file-mapping, or remove it\.$"
+scaffold_map '{"[web-root]/.htaccess": {"prepend": "assets/scaffold/prepend.htaccess", "append": "assets/scaffold/append.htaccess"}, "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"}, "[web-root]/humans.txt": "assets/scaffold/humans.txt"}'
+out=$(run "$scaffold" staging branch main)
+expect_not "scaffold: another mapped file passes" "$out" '::error::'
+rm "$scaffold/assets/scaffold/humans.txt" "$scaffold/assets/scaffold/append.robots.txt"
+out=$(run "$scaffold" staging branch main)
+expect "scaffold: a mapped file that the commit lacks is refused" "$out" '^::error::composer\.json maps assets/scaffold/append\.robots\.txt in extra\.drupal-scaffold\.file-mapping, and the commit lacks it'
+echo 'Disallow: /search' >"$scaffold/assets/scaffold/append.robots.txt"
+mkdir -p "$scaffold/deploy/apache"
+echo 'Options -Indexes' >"$scaffold/deploy/apache/prepend.htaccess"
+out=$(run "$scaffold" staging branch main)
+expect "deploy files: Composer's files are refused there" "$out" '^::error::Nothing reads deploy/apache/prepend\.htaccess: the files of deploy/ are apache-decoupled/routing\.htaccess, cron/crontab, modsecurity/waf\.conf and php/php\.ini'
+rm -r "$scaffold/deploy/apache"
+mkdir -p "$scaffold/deploy/cron"
+ln -s ../php/php.ini "$scaffold/deploy/cron/crontab"
+out=$(run "$scaffold" staging branch main)
+expect "deploy files: a link is refused" "$out" '^::error::deploy/cron/crontab is a link in the commit'
+rm -r "$scaffold/deploy/cron"
 mkdir -p "$scaffold/deploy/apache-decoupled/routing.htaccess cron"
 echo '* * * * * drush cron' >"$scaffold/deploy/apache-decoupled/routing.htaccess cron/crontab"
 out=$(run "$scaffold" staging branch main)
@@ -612,6 +730,11 @@ echo 'not a folder' >"$scaffold/deploy"
 scaffold_map '{}'
 out=$(run "$scaffold" staging branch main)
 expect "deploy files: deploy as a file is refused" "$out" '^::error::deploy is no folder in the commit'
+rm "$scaffold/deploy"
+rm -r "$scaffold/assets/scaffold"
+echo 'not a folder' >"$scaffold/assets/scaffold"
+out=$(run "$scaffold" staging branch main)
+expect "scaffold files: assets/scaffold as a file is refused" "$out" '^::error::assets/scaffold is no folder in the commit'
 
 # A "." in a path is refused: git on the server cannot read "./nextjs".
 dot=$(project dot-path '

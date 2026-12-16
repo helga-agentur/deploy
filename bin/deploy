@@ -119,14 +119,19 @@ commit_file() {
 }
 
 # Prints the files below the folder $1 of the commit to deploy, one per
-# line, links included (see in_commit).
+# line, links included (see in_commit). From disk, a file that git ignores
+# does not count.
 commit_files() {
   if git cat-file -e "$sha^{commit}" 2>/dev/null; then
     if [ "$(git cat-file -t "$sha:$1" 2>/dev/null)" = tree ]; then
       git -c core.quotePath=false ls-tree -r --name-only "$sha:$1" | sed "s#^#$1/#"
     fi
   elif [ -d "$1" ]; then
-    find "$1" ! -type d | LC_ALL=C sort
+    if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+      git -c core.quotePath=false ls-files --cached --others --exclude-standard -- "$1" | LC_ALL=C sort
+    else
+      find "$1" ! -type d | LC_ALL=C sort
+    fi
   fi
 }
 
@@ -139,22 +144,34 @@ commit_link() {
   fi
 }
 
-# The files of deploy/, each in the folder of the program that reads it (see
-# the README): Composer's scaffold reads those of apache/, the deploy the
-# others.
-deploy_files="apache/prepend.htaccess apache/append.htaccess apache/append.robots.txt apache-decoupled/routing.htaccess cron/crontab modsecurity/waf.conf php/php.ini"
+# The files of deploy/, which the deploy reads, each in the folder of the
+# program on the servers that it is for (see the README).
+deploy_files="apache-decoupled/routing.htaccess cron/crontab modsecurity/waf.conf php/php.ini"
 
-# Fails on a file of deploy/ that nothing would read, without a word: one
-# that the deploy does not know, or one of deploy/apache/ that composer.json
-# does not give to Composer's scaffold, which writes .htaccess and
-# robots.txt into Drupal's web root. Also on a link there, which the
-# servers read as git keeps it (its target's name), and on a file of
-# deploy/ that composer.json maps and the commit lacks, which would stop
+# The place in Drupal's web root that the name of a file of assets/scaffold/
+# gives it, as "<operation> <target>" for extra.drupal-scaffold.file-mapping
+# in composer.json; nothing for another name or a file in a folder there.
+scaffold_target() {
+  case $1 in
+    */*) ;;
+    prepend.htaccess) echo "prepend .htaccess" ;;
+    append.htaccess) echo "append .htaccess" ;;
+    append.robots.txt) echo "append robots.txt" ;;
+    settings.php | settings.*.php | *.services.yml) echo "path sites/default/$1" ;;
+  esac
+}
+
+# Fails on a file of deploy/ or assets/scaffold/ that nothing would read,
+# without a word: in deploy/, one that the deploy does not know, or a link,
+# which the servers would read as git keeps it (its target's name); in
+# assets/scaffold/, one that composer.json does not give to Composer's
+# scaffold, or not to the place its name says. Also on a file of deploy/ or
+# assets/ that composer.json maps and the commit lacks, which would stop
 # composer install on each server.
-check_deploy_files() {
+check_project_files() {
   local file known name target operation
   if in_commit deploy && ! in_commit deploy tree; then
-    fail "deploy is no folder in the commit: the files for the servers lie in the folder deploy/ (see the README of helga-agentur/drupal-deploy)."
+    fail "deploy is no folder in the commit: the files that the deploy reads lie in the folder deploy/ (see the README of helga-agentur/drupal-deploy)."
   fi
   while IFS= read -r file; do
     [ -n "$file" ] || continue
@@ -169,22 +186,34 @@ check_deploy_files() {
     if commit_link "$file"; then
       fail "$file is a link in the commit, and the servers would read its target's name: put the file itself there."
     fi
-    case ${file#deploy/} in
-      apache/prepend.htaccess) target=.htaccess operation=prepend ;;
-      apache/append.htaccess) target=.htaccess operation=append ;;
-      apache/append.robots.txt) target=robots.txt operation=append ;;
-      *) continue ;;
-    esac
-    commit_file composer.json | jq -e --arg target "[web-root]/$target" --arg operation "$operation" --arg file "$file" '
-      .extra["drupal-scaffold"]["file-mapping"][$target] | objects | .[$operation] | strings
-      | ltrimstr("./") == $file' >/dev/null 2>&1 ||
-      fail "Composer's scaffold reads $file only where composer.json maps it, and it does not: add \"$operation\": \"$file\" to \"[web-root]/$target\" in extra.drupal-scaffold.file-mapping."
   done < <(commit_files deploy)
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    read -r operation target <<<"$(scaffold_target "${file#assets/scaffold/}")"
+    if [ -n "$target" ]; then
+      if commit_file composer.json | jq -e --arg target "[web-root]/$target" --arg file "$file" '
+        .extra["drupal-scaffold"]["file-mapping"][$target] | objects
+        | .overwrite == false and (.path | strings | ltrimstr("./")) == $file' >/dev/null 2>&1; then
+        fail "composer.json maps $file with \"overwrite\": false, and Composer's scaffold would leave an older [web-root]/$target in place: remove \"overwrite\": false."
+      fi
+      commit_file composer.json | jq -e --arg target "[web-root]/$target" --arg operation "$operation" --arg file "$file" '
+        .extra["drupal-scaffold"]["file-mapping"][$target]
+        | if $operation == "path" then (strings, (objects | .path | strings)) else (objects | .[$operation] | strings) end
+        | ltrimstr("./") == $file' >/dev/null 2>&1 && continue
+      if [ "$operation" = path ]; then
+        fail "Composer's scaffold writes $file into Drupal's web root only where composer.json maps it, and it does not: add \"[web-root]/$target\": \"$file\" to extra.drupal-scaffold.file-mapping."
+      fi
+      fail "Composer's scaffold reads $file only where composer.json maps it, and it does not: add \"$operation\": \"$file\" to \"[web-root]/$target\" in extra.drupal-scaffold.file-mapping."
+    fi
+    commit_file composer.json | jq -e --arg file "$file" '
+      [.extra["drupal-scaffold"]["file-mapping"]? // {} | .. | strings | ltrimstr("./")] | any(. == $file)' >/dev/null 2>&1 ||
+      fail "Composer's scaffold reads $file only where composer.json maps it, and it does not: map it in extra.drupal-scaffold.file-mapping, or remove it."
+  done < <(commit_files assets/scaffold)
   while IFS= read -r file; do
     [ -z "$file" ] || in_commit "$file" ||
       fail "composer.json maps $file in extra.drupal-scaffold.file-mapping, and the commit lacks it: Composer's scaffold would stop composer install on each server."
   done < <(commit_file composer.json | jq -r '[.extra["drupal-scaffold"]["file-mapping"]? // {} | .. | strings
-    | ltrimstr("./") | select(startswith("deploy/"))] | unique[]' 2>/dev/null)
+    | ltrimstr("./") | select(startswith("deploy/") or startswith("assets/"))] | unique[]' 2>/dev/null)
 }
 
 # Whether the paths $1 and $2 are the same or one lies in the other.
@@ -495,12 +524,25 @@ load_settings() {
   get_setting docroot docroot web
   relative_path "$docroot" || fail "docroot in $config_file must be a plain relative path (see the README)."
   in_commit "$docroot" tree || fail "docroot in $config_file: the folder $docroot is not in the commit."
-  # Drupal's settings of each environment, where Composer's scaffold writes
-  # settings.php from settings/ (see the README): DRUPAL_ENVIRONMENT picks
-  # the file, and without it Drupal stops after the checkout.
-  if in_commit settings/assets/settings.php && ! in_commit "settings/settings.$environment.php"; then
-    fail "settings/settings.$environment.php is not in the commit, and Drupal picks the settings of $environment from it (DRUPAL_ENVIRONMENT): add it, or name the environment in $config_file after the file."
+  # Drupal's settings come from assets/scaffold/, which Composer's scaffold
+  # writes into the site folder (see the README): nothing there is tracked,
+  # and DRUPAL_ENVIRONMENT picks the environment's file, without which Drupal
+  # stops after the checkout.
+  local tracked
+  if in_commit "$docroot/sites/default" && ! in_commit "$docroot/sites/default" tree; then
+    fail "$docroot/sites/default is no folder in the commit: Drupal's site folder is Composer's scaffold's to write (see the README of helga-agentur/drupal-deploy)."
   fi
+  tracked=$(commit_files "$docroot/sites/default" | sed -n 1p)
+  if [ -n "$tracked" ]; then
+    fail "$tracked is tracked, and nothing in $docroot/sites/default may be: Composer's scaffold writes the site folder's files from assets/scaffold/, and the project's .gitignore ignores them there (see the README of helga-agentur/drupal-deploy)."
+  fi
+  if in_commit assets/scaffold && ! in_commit assets/scaffold tree; then
+    fail "assets/scaffold is no folder in the commit: the files that Composer's scaffold writes into Drupal's web root lie in the folder assets/scaffold/ (see the README of helga-agentur/drupal-deploy)."
+  fi
+  in_commit assets/scaffold/settings.php ||
+    fail "assets/scaffold/settings.php is not in the commit: Composer's scaffold writes Drupal's settings.php from it (see the README of helga-agentur/drupal-deploy)."
+  in_commit "assets/scaffold/settings.$environment.php" ||
+    fail "assets/scaffold/settings.$environment.php is not in the commit, and Drupal picks the settings of $environment from it (DRUPAL_ENVIRONMENT): add it, or name the environment in $config_file after the file."
   get_setting theme theme ""
   if [ -n "$theme" ]; then
     relative_path "$theme" || fail "theme in $config_file must be a plain relative path (see the README)."
@@ -515,7 +557,7 @@ load_settings() {
       fail "theme_script in $config_file: $theme/package.json has no script \"$theme_script\"."
   fi
   get_setting commands commands ""
-  check_deploy_files
+  check_project_files
   cron_jobs=""
   if in_commit deploy/cron/crontab; then
     read_cron_jobs
