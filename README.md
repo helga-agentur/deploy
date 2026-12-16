@@ -175,7 +175,7 @@ deploys off one website.
    hand on a stable tag `vX.Y.Z`; started by hand, it also takes a
    [rollback](#rollback). A tag can be moved by whoever may push to
    this repository: pin a commit
-   (`helga-agentur/drupal-deploy@<sha> # v0.8.1`) for a fixed version.
+   (`helga-agentur/drupal-deploy@<sha> # v0.8.2`) for a fixed version.
 2. Write `deploy.yml` in the project's root: start from
    [examples/deploy.yml](examples/deploy.yml) or, for turbo-next,
    [examples/deploy-decoupled.yml](examples/deploy-decoupled.yml). Remove
