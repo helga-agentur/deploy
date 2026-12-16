@@ -523,7 +523,20 @@ load_settings() {
   [[ $releases_keep =~ ^[1-9][0-9]*$ ]] || fail "releases_keep in $config_file must be a whole number above 0."
   get_setting docroot docroot web
   relative_path "$docroot" || fail "docroot in $config_file must be a plain relative path (see the README)."
-  in_commit "$docroot" tree || fail "docroot in $config_file: the folder $docroot is not in the commit."
+  # The web root that Composer's scaffold writes, and creates where the
+  # project tracks nothing in it (git keeps no empty folder): Drupal's
+  # settings land below it.
+  if in_commit composer.json; then
+    local web_root
+    web_root=$(commit_file composer.json | jq -r '(.extra["drupal-scaffold"].locations["web-root"])? | strings' 2>/dev/null || true)
+    [ -n "$web_root" ] ||
+      fail "composer.json names no web root: set extra.drupal-scaffold.locations.web-root to \"$docroot/\", docroot in $config_file, where Composer's scaffold writes Drupal's web root and settings."
+    [ "$(sed -E 's#^(\./)+##; s#/+$##' <<<"$web_root")" = "$docroot" ] ||
+      fail "docroot in $config_file is $docroot, but Composer's scaffold writes Drupal's web root and settings into ${web_root//$'\n'/ } (extra.drupal-scaffold.locations.web-root in composer.json): make them the same folder."
+  fi
+  if in_commit "$docroot" && ! in_commit "$docroot" tree; then
+    fail "docroot in $config_file: $docroot is no folder in the commit."
+  fi
   # Drupal's settings come from assets/scaffold/, which Composer's scaffold
   # writes into the site folder (see the README): nothing there is tracked,
   # and DRUPAL_ENVIRONMENT picks the environment's file, without which Drupal

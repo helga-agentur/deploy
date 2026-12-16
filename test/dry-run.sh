@@ -36,14 +36,14 @@ lock_for() {
 
 # Writes composer.json of the folder $1, in which Composer's scaffold maps
 # each settings and services file of assets/scaffold/ into the site folder
-# ($2: more of the mapping, as JSON), and its composer.lock ($3: its
-# packages, as JSON).
+# of the web root web/ ($2: more of the mapping, as JSON), and its
+# composer.lock ($3: its packages, as JSON).
 compose() {
   local more=${2:-}
   [ -n "$more" ] || more='{}'
   (cd "$1" && find assets/scaffold -maxdepth 1 -type f \( -name 'settings*.php' -o -name '*.services.yml' \) 2>/dev/null | LC_ALL=C sort) |
     jq -Rn --argjson more "$more" '[inputs | {key: ("[web-root]/sites/default/" + ltrimstr("assets/scaffold/")), value: .}]
-      | from_entries + $more | {name: "example/site", extra: {"drupal-scaffold": {"file-mapping": .}}}' >"$1/composer.json"
+      | from_entries + $more | {name: "example/site", extra: {"drupal-scaffold": {locations: {"web-root": "web/"}, "file-mapping": .}}}' >"$1/composer.json"
   lock_for "$1" "${3:-}"
 }
 
@@ -456,6 +456,44 @@ git -C "$local_run" remote set-url origin https://github.com/acme/site.git/
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=staging bash "$package_dir/bin/deploy" 2>&1) || true)
 expect "an origin ending in .git/ gives owner/name" "$out" '^export DEPLOY_REPOSITORY=acme/site$'
 
+# Composer creates the web root: a commit that tracks nothing in web/ is
+# deployed, where composer.json names web/ as its web root, also as ./web.
+no_web=$(project no-web '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  staging:
+    drupal: [ { host: h, user: d } ]')
+git -C "$no_web" init -q
+git -C "$no_web" add assets composer.json composer.lock
+git -C "$no_web" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m one
+git -C "$no_web" remote add origin https://github.com/acme/site.git
+no_web_run() { (cd "$no_web" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=staging bash "$package_dir/bin/deploy" 2>&1) || true; }
+out=$(no_web_run)
+expect_not "docroot: a commit without web/ passes" "$out" '::error::'
+expect "docroot: a commit without web/ is deployed into web" "$out" '^export DEPLOY_DOCROOT=web$'
+web_root() {
+  jq "$1" "$no_web/composer.json" >"$no_web/composer.json.new" && mv "$no_web/composer.json.new" "$no_web/composer.json"
+  lock_for "$no_web"
+  git -C "$no_web" add composer.json composer.lock
+  git -C "$no_web" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m "$1"
+}
+web_root '.extra["drupal-scaffold"].locations["web-root"] = "./web"'
+out=$(no_web_run)
+expect_not "docroot: the web root ./web is web" "$out" '::error::'
+web_root 'del(.extra["drupal-scaffold"].locations)'
+out=$(no_web_run)
+expect "docroot: composer.json without a web root is refused" "$out" "^::error::composer\\.json names no web root: set extra\\.drupal-scaffold\\.locations\\.web-root to \"web/\", docroot in deploy\\.yml, where Composer's scaffold writes Drupal's web root and settings\\.$"
+web_root '.extra["drupal-scaffold"].locations["web-root"] = "./"'
+out=$(no_web_run)
+expect "docroot: the project's root as web root is refused" "$out" 'docroot in deploy\.yml is web, but Composer.s scaffold writes Drupal.s web root and settings into \./ '
+web_root '.extra["drupal-scaffold"].locations["web-root"] = "web/"'
+rm -rf "$no_web/web"
+echo 'not a folder' >"$no_web/web"
+git -C "$no_web" add web
+git -C "$no_web" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m file
+out=$(no_web_run)
+expect "docroot: a file in its place is refused" "$out" '^::error::docroot in deploy\.yml: web is no folder in the commit\.$'
+
 # What the server printed last reaches Slack when no step named an error:
 # ssh is replaced by a script that prints a failing composer run.
 mkdir -p "$work/bin"
@@ -771,7 +809,7 @@ out=$(run "$breaking" docroot-typo branch main)
 expect "two YAML documents are refused" "$out" 'must hold one YAML document'
 sed -i.bak '/^---$/,$d' "$breaking/deploy.yml"
 out=$(run "$breaking" docroot-typo branch main)
-expect "a docroot that is not in the commit is refused" "$out" 'the folder webroot is not in the commit'
+expect "a docroot other than composer.json's web root is refused" "$out" "^::error::docroot in deploy\\.yml is webroot, but Composer's scaffold writes Drupal's web root and settings into web/ \\(extra\\.drupal-scaffold\\.locations\\.web-root in composer\\.json\\): make them the same folder\\.$"
 sed -i.bak 's#^    docroot: webroot$#    docroot: web/#' "$breaking/deploy.yml"
 out=$(run "$breaking" docroot-typo branch main)
 expect "a docroot with a trailing / is named as such" "$out" 'docroot in deploy.yml must be a plain relative path'

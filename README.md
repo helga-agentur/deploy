@@ -291,7 +291,7 @@ does not name is refused, except at the top a key that starts with `x-`
 | `status_report` | `warn` | Errors of Drupal's status report that it did not have before the deploy: `stop` fails the deploy (the site runs the new code then), `warn` warns, `ignore` does not check. |
 | `dev_modules` | on production: `devel`, `devel_generate`, `devel_kint_extras`, `kint`, `webprofiler`, `upgrade_status`, `stage_file_proxy`; else none | Modules that warn when they are on after the deploy: a list of machine names. |
 | `timeouts` | `fetch: 10`, `composer: 20`, `dump: 30`, `drush_deploy: 30`, `drush: 10`, `theme: 15`, `commands: 15`, `build: 20`, `restart: 5` | Minutes a kind of step may run before it is stopped and the deploy fails; a map that changes some of them. `dump` also covers the import of `restore-dump`, `drush` every other Drush call, `commands` each command, `build` the app's `npm ci` and build, `restart` the app's restart. |
-| `docroot` | `web` | Drupal's folder in the checkout. |
+| `docroot` | `web` | Drupal's folder in the checkout: the web root that `composer.json` names (`extra.drupal-scaffold.locations.web-root`, such as `web/`), which `composer install` creates where the project tracks nothing in it. |
 | `app_dir` | `nextjs` | The app's folder in the repository, with `package.json` (a `build` script) and `package-lock.json`. |
 | `releases_keep` | `3` | Finished app releases kept. |
 | `environments.<name>.drupal` | required | The Drupal websites, each with `host`, `user`, `path` (checkout in the home, default `web`), `url` (checked at the end: it has to answer below 400, or 401 behind a password), `checks` (paths below `url` checked after it, with the same rule: a path such as `/user/login`, or a map with `path`, `status` (the code it has to answer with; redirects are followed unless it is a 3xx) and `contains` (text the answer has to hold; `{commit}` and `{short}` become the deployed commit), such as `{ path: /api/version, contains: "{short}" }`), `webroot` (decoupled: default `www`, outside the checkout), `links` (link in the home: file in the checkout; no link in the checkout, the web root or another link, nor at `~/cnf`, `~/cnf/php.ini` or `~/cnf/waf.conf`, which the deploy writes). |
@@ -354,6 +354,7 @@ takes no wildcards:
 ```json
 "extra": {
   "drupal-scaffold": {
+    "locations": { "web-root": "web/" },
     "file-mapping": {
       "[web-root]/.htaccess": {
         "prepend": "assets/scaffold/prepend.htaccess",
@@ -372,7 +373,8 @@ takes no wildcards:
 ```
 
 A project has only the files it needs. Before it connects anywhere, the
-deploy stops on a tracked file in `web/sites/default`, on a commit without
+deploy stops on a web root other than `docroot` of `deploy.yml`, on a
+tracked file in `web/sites/default`, on a commit without
 `assets/scaffold/settings.php` or the `settings.<environment>.php` of the
 environment it goes to, on a file of `assets/scaffold/` that
 `composer.json` does not map (one of the names above: not to its place),
@@ -634,6 +636,11 @@ it a [rollback](#rollback), and `DEPLOY_RESTORE_DUMP=1` adds the import
 of the dumps.
 
 ## Moving a project to it
+
+GitHub starts a workflow by hand only when it is on the repository's
+default branch, and the example deploys on a push to `main`: while the
+move is on another branch, deploy from a machine ([Run it from a
+machine](#run-it-from-a-machine)).
 
 Remove the old deploy scripts (`release*.sh`, `drupal_release.sh`,
 `remove_webconfig.sh`, `rollback_*.sh` once nothing needs them) and the
