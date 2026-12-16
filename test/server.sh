@@ -5,7 +5,8 @@
 # configuration and of the status report with a stand-in drush, the
 # environment's name, the mark of the web root's .htaccess, the files of
 # deploy/ that OpsOne's ~/cnf takes, the write protection of the site
-# folders and the check of the services files.
+# folders, the check of the services files and the removal of the copies
+# that Composer's scaffold no longer maps.
 # Run: bash test/server.sh
 
 set -euo pipefail
@@ -662,6 +663,101 @@ if command -v php >/dev/null 2>&1; then
   rm -rf "$services/vendor"
 else
   echo "Skipped the services files' warning: no PHP."
+fi
+
+# The copies that Composer's scaffold wrote from the project's files for
+# the commit before and that the commit checked out no longer maps are
+# removed after composer install, where they still hold what they were
+# copied from: not a file git tracks, a link, an addition to a package's
+# file, a file left to the server (overwrite false, skip), a path with "."
+# or "..", one still mapped or one written anew. Read with PHP.
+if command -v php >/dev/null 2>&1; then
+  stale="$work/stale"
+  git init -q "$stale"
+  in_stale() {
+    printf '%s\n' "$2" >"$stale/composer.json"
+    git -C "$stale" add -A
+    git -C "$stale" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m "$1"
+    git -C "$stale" rev-parse HEAD
+  }
+  mkdir -p "$stale/assets/scaffold"
+  for name in settings.php production.services.yml local.services.yml "my site.services.yml" htaccess web.config \
+    tracked.php editorconfig edited.yml once.yml skip.yml outside.txt dot.txt link.yml; do
+    echo "from $name" >"$stale/assets/scaffold/$name"
+  done
+  before=$(in_stale before '{"extra": {"drupal-scaffold": {"locations": {"web-root": "./web/"}, "file-mapping": {
+    "[web-root]/sites/default/settings.php": "assets/scaffold/settings.php",
+    "[web-root]/sites/default/production.services.yml": "assets/scaffold/production.services.yml",
+    "[web-root]/sites/default/local.services.yml": {"path": "./assets/scaffold/local.services.yml", "overwrite": true},
+    "[web-root]/sites/default/my site.services.yml": "assets/scaffold/my site.services.yml",
+    "[web-root]/.htaccess": "assets/scaffold/htaccess",
+    "[web-root]/robots.txt": {"append": "assets/scaffold/append.robots.txt"},
+    "[web-root]/web.config": "assets/scaffold/web.config",
+    "[web-root]/sites/default/tracked.php": "assets/scaffold/tracked.php",
+    "[project-root]/.editorconfig": "assets/scaffold/editorconfig",
+    "[web-root]/sites/default/edited.yml": "assets/scaffold/edited.yml",
+    "[web-root]/sites/default/once.yml": {"path": "assets/scaffold/once.yml", "overwrite": false},
+    "[web-root]/sites/default/skip.yml": {"path": "assets/scaffold/skip.yml", "mode": "skip"},
+    "[web-root]/sites/default/link.yml": "assets/scaffold/link.yml",
+    "[web-root]/../outside.txt": "assets/scaffold/outside.txt",
+    "[web-root]/sites/default/./dot.txt": "assets/scaffold/dot.txt",
+    "[project-root]/tmp/abs.txt": "/etc/hostname"}}}}')
+  mkdir -p "$stale/web/sites/default"
+  echo "from tracked.php" >"$stale/web/sites/default/tracked.php"
+  git -C "$stale" add web/sites/default/tracked.php
+  after=$(in_stale after '{"extra": {"drupal-scaffold": {"locations": {"web-root": "web"}, "file-mapping": {
+    "[web-root]/sites/default/settings.php": {"path": "assets/scaffold/settings.php"},
+    "[web-root]/.htaccess": {"append": "assets/scaffold/append.htaccess"},
+    "[web-root]/web.config": false}}}}')
+  for name in settings.php production.services.yml local.services.yml "my site.services.yml" edited.yml once.yml skip.yml dot.txt; do
+    cp "$stale/assets/scaffold/$name" "$stale/web/sites/default/$name"
+  done
+  cp "$stale/assets/scaffold/htaccess" "$stale/web/.htaccess"
+  cp "$stale/assets/scaffold/web.config" "$stale/web/web.config"
+  cp "$stale/assets/scaffold/editorconfig" "$stale/.editorconfig"
+  cp "$stale/assets/scaffold/outside.txt" "$stale/outside.txt"
+  echo 'edited on the server' >>"$stale/web/sites/default/edited.yml"
+  ln -s ../../../assets/scaffold/link.yml "$stale/web/sites/default/link.yml"
+  echo 'core' >"$stale/web/robots.txt"
+  stale_files() {
+    sha=$1 run "cd '$stale'; remove_stale_scaffold $2; find . -path ./.git -prune -o -path ./assets -prune -o \( -type f -o -type l \) -print | sort"
+  }
+  out=$(stale_files "$after" "$before")
+  expect "stale: a services file no longer mapped is removed" "$out" '^Removed web/sites/default/production\.services\.yml: Composer.s scaffold wrote it from assets/scaffold/production\.services\.yml for [0-9a-f]{7}, and composer\.json no longer maps it\.$'
+  expect "stale: one mapped with path and ./ is removed" "$out" '^Removed web/sites/default/local\.services\.yml: '
+  expect "stale: a name with a space is removed" "$out" '^Removed web/sites/default/my site\.services\.yml: '
+  expect "stale: one mapped to false is removed" "$out" '^Removed web/web\.config: '
+  expect "stale: one below the project root is removed" "$out" '^Removed \.editorconfig: '
+  for kept in web/sites/default/settings.php web/.htaccess web/robots.txt web/sites/default/tracked.php \
+    web/sites/default/edited.yml web/sites/default/once.yml web/sites/default/skip.yml web/sites/default/link.yml \
+    outside.txt web/sites/default/dot.txt; do
+    expect "stale: $kept stays" "$out" "^\\./${kept//./\\.}\$"
+  done
+  expect_not "stale: nothing else is removed" "$out" '^Removed (web/sites/default/(settings|tracked|edited|once|skip|link|dot)|web/(\.htaccess|robots)|outside|tmp/)'
+  expect "stale: the removal ends well" "$out" '^exit 0$'
+  for name in production.services.yml local.services.yml; do
+    cp "$stale/assets/scaffold/$name" "$stale/web/sites/default/$name"
+  done
+  out=$(stale_files "$after" "''")
+  expect_not "stale: without a commit before, nothing is removed" "$out" '^Removed'
+  out=$(stale_files "$after" "$after")
+  expect_not "stale: from the same commit, nothing is removed" "$out" '^Removed'
+  out=$(stale_files "$after" 0123456789012345678901234567890123456789)
+  expect_not "stale: from a commit not here, nothing is removed" "$out" '^Removed'
+  expect "stale: from a commit not here, the deploy goes on" "$out" '^exit 0$'
+  broken=$(in_stale broken '{"extra": {"drupal-scaffold": {"file-mapping": {},}}}')
+  out=$(stale_files "$broken" "$before")
+  expect_not "stale: when composer.json of the commit is no JSON, nothing is removed" "$out" '^Removed'
+  expect "stale: when composer.json of the commit is no JSON, the deploy goes on" "$out" '^exit 0$'
+  git -C "$stale" rm -q composer.json
+  git -C "$stale" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m none
+  out=$(stale_files "$(git -C "$stale" rev-parse HEAD)" "$before")
+  expect_not "stale: without composer.json in the commit, nothing is removed" "$out" '^Removed'
+  out=$(stale_files "$after" "$broken")
+  expect_not "stale: when composer.json before is no JSON, nothing is removed" "$out" '^Removed'
+  expect "stale: when composer.json before is no JSON, the deploy goes on" "$out" '^exit 0$'
+else
+  echo "Skipped the removal of the scaffold's old copies: no PHP."
 fi
 
 echo "$passed passed, $failed failed."

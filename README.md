@@ -85,9 +85,11 @@ On each Drupal website, in the checkout in the website's home:
    a `settings.php`) and of the files in them that Drupal's status report
    protects (`settings.php`, `settings.local.php` and `services.yml`),
    since Composer's scaffold writes into the site folder, checks out the
-   commit (and that
-   it left no file behind),
-   `composer install --no-dev --optimize-autoloader`. A rollback with
+   commit (and that it left no file behind), runs `composer install --no-dev
+   --optimize-autoloader`, then removes each copy that Composer's scaffold
+   made from a file of the project for the commit before and that the new
+   `composer.json` no longer maps, where it still holds what it was copied
+   from and git does not track it. A rollback with
    `restore-dump` imports its dump here.
 5. `drush deploy` (a warning names configuration that still differs from
    the export after it); for a decoupled project `drush turbo-core:setup`; where
@@ -124,7 +126,8 @@ committed build, a file edited by hand) stops the next deploy. The
 checkout leaves files that git does not track where they are, such as
 keys or the files visitors upload into an ignored folder (turbo-next's
 `keys/` and `private/`); Composer still renews its own (`vendor/`,
-contributed modules, scaffold files).
+contributed modules, scaffold files), and the deploy removes the
+scaffold's copies that `composer.json` no longer maps (step 4).
 
 A deploy that stopped after it began to change the checkout is taken up by
 the next one, which forces its checkout (files that git does not track
@@ -404,7 +407,11 @@ has nothing else to do for them: `composer install` writes them, and
 A change in `assets/scaffold/` reaches the web root with the next
 `composer install` or `composer drupal:scaffold` (`ddev composer
 drupal:scaffold`), which also overwrites a change made by hand in the
-web root. DDEV writes `web/sites/default/settings.ddev.php`, and
+web root. The scaffold never removes a file, and `settings.php` loads
+each services file it lists that exists, so an old copy would still
+count: when a file leaves `composer.json`'s mapping, the deploy removes
+its copy on each server (step 4 of [What a deploy does](#what-a-deploy-does));
+in DDEV, remove the copy by hand. DDEV writes `web/sites/default/settings.ddev.php`, and
 adds a line that loads it to a `settings.php` that does not name it: keep
 the name in `assets/scaffold/settings.php`. DDEV's part, in
 `.ddev/config.yaml` (the `:` at the start keeps PHP's own folder):
@@ -474,7 +481,8 @@ through can, but one from before a change of the servers (such as the
 move of the settings to `assets/scaffold/`) may not start there.
 
 On each Drupal website, a rollback is a deploy: maintenance mode, a dump,
-the checkout, `composer install`, `drush deploy`. The database stays as it
+the checkout, `composer install` (and the removal of the copies that
+the older `composer.json` no longer maps), `drush deploy`. The database stays as it
 is, so what the newer code's update hooks changed stays changed, and the
 older code may not work with it. With `restore-dump` ticked as well, each
 Drupal website imports a dump from its history (`drush sql:drop`, then the

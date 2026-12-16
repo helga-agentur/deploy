@@ -15,6 +15,10 @@
 #   deploy-new         cloned by a deploy, Drupal not installed yet
 #   deploy-unfinished  a deploy began to change the checkout and did not
 #                      finish: the next one forces its checkout
+# and the ref refs/deploy/scaffold-from the commit for which Composer's
+# scaffold wrote the files, until the copies that the new commit no longer
+# maps are removed (see remove_stale_scaffold); a ref keeps the commit from
+# git gc.
 # In ~/.deploy, <name>.revision says what runs and <name>.history lists the
 # deploys (see record_deploy); <name>.config-status keeps the configuration
 # that differed from the export when the last deploy ended.
@@ -409,6 +413,95 @@ drupal_installed() {
   local bootstrap
   bootstrap=$(drush status --field=bootstrap 2>/dev/null) || return 1
   [[ $bootstrap == *Successful* ]]
+}
+
+# The files that Composer's scaffold writes from a file of the project in
+# the commit $1, as "<path>\t<source>" per line, both below the checkout:
+# the keys of extra.drupal-scaffold.file-mapping in its composer.json,
+# below its web root (locations.web-root, ./ by default) or its project
+# root, with the file each is copied from. Left out: append and prepend,
+# which add to a package's file; false, "mode": "skip" and "overwrite":
+# false, which may leave a file the scaffold did not write; absolute paths
+# and paths with "." or "..". With $2 = mapped, every path that the
+# scaffold writes or changes, without its source and without leaving any
+# out. Fails when the commit's
+# composer.json is missing or not JSON. Read with PHP: the servers have no
+# jq.
+scaffold_files() {
+  # shellcheck disable=SC2016  # PHP's variables
+  git show "$1:composer.json" 2>/dev/null | php -r '
+    $json = json_decode(stream_get_contents(STDIN), true);
+    if (!is_array($json)) {
+      exit(1);
+    }
+    $scaffold = $json["extra"]["drupal-scaffold"] ?? [];
+    $scaffold = is_array($scaffold) ? $scaffold : [];
+    $web = $scaffold["locations"]["web-root"] ?? "./";
+    $web = trim(preg_replace("#^(\./)+#", "", (is_string($web) ? $web : "./") . "/"), "/");
+    $map = $scaffold["file-mapping"] ?? [];
+    foreach (is_array($map) ? $map : [] as $key => $value) {
+      $key = (string) $key;
+      if ($argv[1] === "mapped") {
+        if ($value === false || (is_array($value) && ($value["mode"] ?? "") === "skip")) {
+          continue;
+        }
+        $source = "";
+      }
+      elseif (is_string($value)) {
+        $source = $value;
+      }
+      elseif (is_array($value) && is_string($value["path"] ?? NULL) && !isset($value["append"]) && !isset($value["prepend"])
+        && ($value["mode"] ?? "replace") === "replace" && ($value["overwrite"] ?? TRUE) !== FALSE) {
+        $source = $value["path"];
+      }
+      else {
+        continue;
+      }
+      if (strpos($key, "[web-root]/") === 0) {
+        $path = ($web === "" ? "" : "$web/") . substr($key, strlen("[web-root]/"));
+      }
+      elseif (strpos($key, "[project-root]/") === 0) {
+        $path = substr($key, strlen("[project-root]/"));
+      }
+      else {
+        continue;
+      }
+      if ($argv[1] === "mapped") {
+        // What protects a file: also as the scaffold resolves "./".
+        echo $path, "\n", preg_replace("#(^|/)(\./)+#", "$1", $path), "\n";
+        continue;
+      }
+      $source = preg_replace("#^(\./)+#", "", $source);
+      foreach ([$path, $source] as $name) {
+        if ($name === "" || $name[0] === "/" || preg_match("#(^|/)\.\.?(/|$)#", $name) || strpbrk($name, "\t\n\r") !== FALSE) {
+          continue 2;
+        }
+      }
+      echo "$path\t$source\n";
+    }
+  ' "${2:-whole}"
+}
+
+# Removes, after composer install, each file that Composer's scaffold wrote
+# from a file of the project for the commit $1 and that the commit checked
+# out no longer maps: the scaffold writes files but never removes one, and
+# settings.php loads each services file it lists that exists. Only a copy
+# that still holds what it was copied from goes; a file that git tracks, a
+# link and a file that a package's scaffold wrote again stay. When the
+# commit's composer.json cannot be read, nothing is removed.
+remove_stale_scaffold() {
+  local before=$1 mapped path source
+  [ -n "$before" ] && [ "$before" != "$DEPLOY_SHA" ] && git cat-file -e "$before^{commit}" 2>/dev/null || return 0
+  mapped=$(scaffold_files "$DEPLOY_SHA" mapped) || return 0
+  while IFS=$'\t' read -r path source; do
+    [ -n "$path" ] || continue
+    if grep -qxF -- "$path" <<<"$mapped" || [ ! -f "$path" ] || [ -L "$path" ] ||
+      git cat-file -e ":$path" 2>/dev/null || ! git show "$before:$source" 2>/dev/null | cmp -s - "$path"; then
+      continue
+    fi
+    rm -f -- "$path"
+    echo "Removed $path: Composer's scaffold wrote it from $source for $(git rev-parse --short "$before"), and composer.json no longer maps it."
+  done < <(scaffold_files "$before" || true)
 }
 
 # A new checkout in $1: an empty repository with both marks, moved into the
@@ -1260,6 +1353,10 @@ main() {
 
   step "Checkout"
   DEPLOY_CHANGED=1
+  # Kept until the copies are removed, also over a deploy that stops before.
+  if ! git rev-parse --verify -q refs/deploy/scaffold-from >/dev/null; then
+    git update-ref refs/deploy/scaffold-from HEAD 2>/dev/null || true
+  fi
   touch .git/deploy-unfinished
   DEPLOY_UNPROTECTED=1
   site_permissions u+w
@@ -1285,6 +1382,8 @@ main() {
   COMPOSER_MEMORY_LIMIT=-1 limit composer with_composer_token composer "${composer_args[@]}"
   # Their last use: Drupal, npm and the commands run in this shell.
   unset DEPLOY_GITHUB_TOKEN DEPLOY_COMPOSER_TOKEN
+  remove_stale_scaffold "$(git rev-parse --verify -q refs/deploy/scaffold-from || true)"
+  git update-ref -d refs/deploy/scaffold-from 2>/dev/null || true
 
   if [ "$installed" = 0 ]; then
     if drupal_installed; then
