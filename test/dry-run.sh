@@ -30,15 +30,15 @@ lock_file() {
 # the files a decoupled project and links need.
 project() {
   local dir="$work/$1"
-  mkdir -p "$dir/web/themes/custom/x" "$dir/conf"
+  mkdir -p "$dir/web/themes/custom/x" "$dir/deploy"
   echo '{"scripts": {"live": "x", "build": "x"}}' >"$dir/web/themes/custom/x/package.json"
   echo '{}' >"$dir/web/themes/custom/x/package-lock.json"
   local text=${2//ssh-ed25519 AAAA/ssh-ed25519 $key_a}
   printf '%s\n' "${text//ssh-ed25519 BBBB/ssh-ed25519 $key_b}" >"$dir/deploy.yml"
   echo '{"name": "example/site"}' >"$dir/composer.json"
   lock_file >"$dir/composer.lock"
-  echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/conf/routing.htaccess"
-  echo 'max_input_vars = 4000' >"$dir/conf/php.ini"
+  echo 'RewriteRule ^(.*)$ http://127.0.0.1:3000/$1 [P,L]' >"$dir/deploy/routing.htaccess"
+  echo 'max_input_vars = 4000' >"$dir/deploy/php.ini"
   if grep -q '^decoupled: true' <<<"$2"; then
     mkdir -p "$dir/nextjs"
     echo '{"scripts": {"build": "next build"}}' >"$dir/nextjs/package.json"
@@ -130,7 +130,7 @@ known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
   integration:
     drupal:
-      - { host: h, user: site-int, path: project, webroot: www, links: { cnf/php.ini: conf/php.ini } }
+      - { host: h, user: site-int, path: project, webroot: www, links: { cnf/php.ini: deploy/php.ini } }
     app:
       - { host: h, user: site-int-node, port: 40001, entry: app.js, restart: "sudo service nodejs-x restart" }')
 mkdir -p "$decoupled/nextjs"
@@ -143,7 +143,7 @@ expect "decoupled: found" "$out" '^Decoupled: yes, app in nextjs/\.$'
 expect "decoupled: Drupal first" "$out" '== site-int@h: drupal'
 expect "decoupled: app website" "$out" '== site-int-node@h: app'
 expect "decoupled: port to Drupal" "$out" '^export DEPLOY_APP_PORT=40001$'
-expect "decoupled: links" "$out" "DEPLOY_LINKS=\\$'cnf/php.ini\\\\tconf/php.ini'"
+expect "decoupled: links" "$out" "DEPLOY_LINKS=\\$'cnf/php.ini\\\\tdeploy/php.ini'"
 expect "decoupled: restart" "$out" "^export DEPLOY_APP_RESTART=sudo\\\\ service\\\\ nodejs-x\\\\ restart$"
 expect "decoupled: app path default" "$out" '^export DEPLOY_PATH=app$'
 expect "decoupled: releases kept" "$out" '^export DEPLOY_RELEASES_KEEP=3$'
@@ -305,7 +305,7 @@ environments:
   absolute-path:
     drupal: [ { host: h, user: d, path: /home/d/web } ]
   missing-link:
-    drupal: [ { host: h, user: d, links: { cnf/php.ini: conf/missing.ini } } ]
+    drupal: [ { host: h, user: d, links: { cnf/php.ini: deploy/missing.ini } } ]
   unknown-host:
     drupal: [ { host: other.example.com, user: d } ]
   bad-url:
@@ -319,7 +319,7 @@ expect "an empty value in the environment overrides the top" "$out" "^export DEP
 out=$(run "$types" absolute-path branch main)
 expect "an absolute path is refused" "$out" 'path of d@h in deploy.yml must be a path in the home'
 out=$(run "$types" missing-link branch main)
-expect "a link to a missing file is refused" "$out" 'conf/missing.ini is not in the commit'
+expect "a link to a missing file is refused" "$out" 'deploy/missing.ini is not in the commit'
 out=$(run "$types" unknown-host branch main)
 expect "a host without a key is refused in a dry run too" "$out" 'known_hosts in deploy.yml has no valid key of other.example.com'
 out=$(run "$types" bad-url branch main)
@@ -371,9 +371,9 @@ out=$(run "$app" zero branch main)
 expect "port 0 is refused" "$out" 'needs a port from 1 to 65535'
 out=$(run "$app" list-restart branch main)
 expect "a restart that is a list is refused" "$out" 'for path, webroot, url, restart and entry'
-rm "$app/conf/routing.htaccess"
+rm "$app/deploy/routing.htaccess"
 out=$(run "$app" zero branch main)
-expect "a decoupled project without routing file is refused" "$out" 'conf/routing.htaccess with its proxy to 127.0.0.1:3000 is missing'
+expect "a decoupled project without routing file is refused" "$out" 'deploy/routing.htaccess with its proxy to 127.0.0.1:3000 is missing'
 rm -r "$app/nextjs"
 out=$(run "$app" zero branch main)
 expect "decoupled: true without the app folder is refused" "$out" 'nextjs/package.json is missing'
@@ -509,11 +509,11 @@ cat >"$local_run/deploy.yml" <<YML
 known_hosts: ["h ssh-ed25519 $key_a"]
 environments:
   production:
-    drupal: [ { host: h, user: d, links: { cnf/php.ini: conf/php.ini } } ]
+    drupal: [ { host: h, user: d, links: { cnf/php.ini: deploy/php.ini } } ]
 YML
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
-expect "a file only on disk is not in the commit" "$out" 'conf/php.ini is not in the commit'
-git -C "$local_run" add conf/php.ini
+expect "a file only on disk is not in the commit" "$out" 'deploy/php.ini is not in the commit'
+git -C "$local_run" add deploy/php.ini
 git -C "$local_run" -c user.email=t@t -c user.name=t -c commit.gpgSign=false commit -q -m php.ini
 git -C "$local_run" tag v1.2.4
 out=$( (cd "$local_run" && DEPLOY_DRY_RUN=1 DEPLOY_ENVIRONMENT=production bash "$package_dir/bin/deploy" 2>&1) || true)
@@ -545,7 +545,7 @@ environments:
     docroot: webroot
     drupal: [ { host: h, user: d } ]
   link-on-checkout:
-    drupal: [ { host: h, user: d, path: project, links: { project: conf } } ]
+    drupal: [ { host: h, user: d, path: project, links: { project: deploy } } ]
   two-documents:
     drupal: [ { host: h, user: d } ]
 ---
@@ -573,7 +573,7 @@ environments:
     drupal: [ { host: h, user: d, paht: project } ]
   links:
     maintainance: ~
-    drupal: [ { host: h, user: d, links: { cnf: conf, cnf/php.ini: conf/php.ini } } ]')
+    drupal: [ { host: h, user: d, links: { cnf: deploy, cnf/php.ini: deploy/php.ini } } ]')
 out=$(run "$strict" typo branch main)
 expect "unknown keys are refused" "$out" 'keys it does not know \(misspelled\?\): maintainance, environments.typo.drupal: paht, environments.links: maintainance'
 sed -i.bak -e '/^maintainance: true$/d' -e '/^    maintainance: ~$/d' -e 's/ paht: project//' "$strict/deploy.yml"
@@ -581,13 +581,13 @@ out=$(run "$strict" typo branch main)
 expect "x- keys at the top are free" "$out" '== d@h: drupal'
 out=$(run "$strict" links branch main)
 expect "links in each other are refused" "$out" 'cnf/php.ini and cnf lie in each other'
-sed -i.bak 's/^theme: .*$/theme: conf/' "$strict/deploy.yml"
+sed -i.bak 's/^theme: .*$/theme: deploy/' "$strict/deploy.yml"
 out=$(run "$strict" typo branch main)
-expect "a theme without package-lock.json is refused" "$out" 'conf/package-lock.json is not in the commit'
-echo '{}' >"$strict/conf/package-lock.json"
-echo '{"scripts": {"build": "x"}}' >"$strict/conf/package.json"
+expect "a theme without package-lock.json is refused" "$out" 'deploy/package-lock.json is not in the commit'
+echo '{}' >"$strict/deploy/package-lock.json"
+echo '{"scripts": {"build": "x"}}' >"$strict/deploy/package.json"
 out=$(run "$strict" typo branch main)
-expect "a theme without its script is refused" "$out" 'conf/package.json has no script "live"'
+expect "a theme without its script is refused" "$out" 'deploy/package.json has no script "live"'
 nested=$(project nested '
 known_hosts: ["h ssh-ed25519 AAAA"]
 decoupled: true
@@ -662,21 +662,21 @@ environments:
     drupal: [ { host: h, user: d, path: project } ]')
 printf '%s\n' '# Comments and empty lines stay out.' '' \
   '*/5  *	* * *  drush cron' '@hourly drush php:eval '\''echo "it\x27s 100\%";'\''' \
-  '0,30 2-4/2 1-31 JAN mon bin/nightly --flag' >"$cron/conf/crontab"
+  '0,30 2-4/2 1-31 JAN mon bin/nightly --flag' >"$cron/deploy/crontab"
 out=$(run "$cron" stage branch main)
-expect "cron: jobs counted" "$out" '^Cron jobs from conf/crontab: 3\.$'
+expect "cron: jobs counted" "$out" '^Cron jobs from deploy/crontab: 3\.$'
 expect "cron: fields joined by one space, a tab before the command" "$out" \
   "^export DEPLOY_CRON=\\$'\\*/5 \\* \\* \\* \\*\\\\tdrush cron\\\\n@hourly\\\\tdrush php:eval"
 expect "cron: @hourly and the quotes of a command" "$out" "\\\\n@hourly\\\\tdrush php:eval \\\\'echo \"it"
 expect "cron: lists, ranges, steps and names" "$out" '0,30 2-4/2 1-31 JAN mon\\tbin/nightly --flag'
 expect_not "cron: no comment sent" "$out" 'Comments and empty lines'
-: >"$cron/conf/crontab"
+: >"$cron/deploy/crontab"
 out=$(run "$cron" stage branch main)
-expect "cron: an empty conf/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
+expect "cron: an empty deploy/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
 expect_not "cron: no count without jobs" "$out" 'Cron jobs from'
-rm "$cron/conf/crontab"
+rm "$cron/deploy/crontab"
 out=$(run "$cron" stage branch main)
-expect "cron: no conf/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
+expect "cron: no deploy/crontab sends no jobs" "$out" "^export DEPLOY_CRON=''$"
 for refused in \
   "MAILTO=someone|line 1: a variable applies to the lines after it" \
   "* * * * drush cron|line 1: \"drush\" is no day of the week" \
@@ -695,20 +695,91 @@ for refused in \
   "* * * * mon-fri x|line 1: \"mon-fri\" is no day of the week" \
   "* * * mon * x|line 1: \"mon\" is no month" \
   "60x * * * * drush cron|line 1: \"60x\" is no minute"; do
-  printf '%s\n' "${refused%%|*}" >"$cron/conf/crontab"
+  printf '%s\n' "${refused%%|*}" >"$cron/deploy/crontab"
   out=$(run "$cron" stage branch main)
-  expect "cron: refuses ${refused%%|*}" "$out" "conf/crontab, ${refused#*|}"
+  expect "cron: refuses ${refused%%|*}" "$out" "deploy/crontab, ${refused#*|}"
 done
-printf '* * * * * echo %0600d\n' 0 >"$cron/conf/crontab"
+printf '* * * * * echo %0600d\n' 0 >"$cron/deploy/crontab"
 out=$(run "$cron" stage branch main)
 expect "cron: refuses a long command" "$out" 'line 1: the command is longer than 500 characters'
 # 150 quotes in 300 characters: 750 once quoted.
-printf "* * * * * echo %0150d%s\n" 0 "$(printf "'%.0s" $(seq 150))" >"$cron/conf/crontab"
+printf "* * * * * echo %0150d%s\n" 0 "$(printf "'%.0s" $(seq 150))" >"$cron/deploy/crontab"
 out=$(run "$cron" stage branch main)
 expect "cron: counts a quote four times" "$out" "line 1: the command is longer than 500 characters \\(a ' counts four\\)"
-printf '%s\n' '* * * * * echo 100\%' >"$cron/conf/crontab"
+printf '%s\n' '* * * * * echo 100\%' >"$cron/deploy/crontab"
 out=$(run "$cron" stage branch main)
-expect "cron: an escaped % passes" "$out" '^Cron jobs from conf/crontab: 1\.$'
+expect "cron: an escaped % passes" "$out" '^Cron jobs from deploy/crontab: 1\.$'
+
+# The files for the servers in conf/, where the deploy read them up to
+# v0.5.0: refused, unless a rollback goes back to a commit from before the
+# move, which reads them there; other files in conf/ are the project's
+# own.
+old=$(project old '
+known_hosts: ["h ssh-ed25519 AAAA"]
+environments:
+  stage:
+    drupal: [ { host: h, user: d, path: project } ]')
+rm -r "$old/deploy"
+mkdir -p "$old/conf"
+echo 'memory_limit = 1G' >"$old/conf/php.ini"
+out=$(run "$old" stage branch main)
+expect "conf/: other files pass" "$out" '^== d@h: drupal'
+expect "conf/: other files pass, deploy/ is sent" "$out" '^export DEPLOY_FILES=deploy$'
+for moved in crontab routing.htaccess; do
+  echo '* * * * * drush cron' >"$old/conf/$moved"
+  out=$(run "$old" stage branch main)
+  expect "conf/$moved is refused" "$out" \
+    "conf/$moved: the deploy reads the files for the servers in deploy/ since v0\.6\.0\. Move each file of conf/ there \(mkdir -p deploy, then git mv conf/<file> deploy/<file>\)"
+  expect "conf/$moved is refused, the commands named" "$out" 'change the paths that name them: commands and links in deploy\.yml'
+  rm "$old/conf/$moved"
+done
+echo '*/5 * * * * drush cron' >"$old/conf/crontab"
+out=$(DEPLOY_ROLLBACK=true run "$old" stage branch main)
+expect "a rollback to a commit with conf/: its jobs are read there" "$out" '^Cron jobs from conf/crontab: 1\.$'
+expect "a rollback to a commit with conf/: said" "$out" '^The commit is from before deploy/: its files for the servers are read in conf/\.$'
+expect "a rollback to a commit with conf/: sent" "$out" '^export DEPLOY_FILES=conf$'
+mkdir -p "$old/deploy"
+echo '0 3 * * * drush cron' >"$old/deploy/crontab"
+out=$(DEPLOY_ROLLBACK=true run "$old" stage branch main)
+expect "a rollback to a commit with files in both folders: conf/ as v0.5.0 read it" "$out" '^Cron jobs from conf/crontab: 1\.$'
+rm "$old/conf/crontab"
+mkdir -p "$old/deploy/conf"
+for moved in crontab php.ini; do
+  mv "$old/deploy/crontab" "$old/deploy/conf/$moved"
+  out=$(run "$old" stage branch main)
+  expect "deploy/conf/$moved is refused" "$out" \
+    'deploy/conf/: git mv conf deploy put the folder inside deploy/, where the deploy does not look\. Move its files up \(git mv deploy/conf/<file> deploy/<file>\)\.'
+  mv "$old/deploy/conf/$moved" "$old/deploy/crontab"
+done
+
+# A command that names conf/ when the commit has none would fail on the
+# servers after drush deploy.
+commands=$(project commands '
+known_hosts: ["h ssh-ed25519 AAAA"]
+commands:
+  - (cat conf/php.ini && echo x) > ~/cnf/php.ini.new
+environments:
+  stage:
+    drupal: [ { host: h, user: d, path: project } ]')
+out=$(run "$commands" stage branch main)
+expect "a command that names conf/ without conf/: refused" "$out" \
+  'commands in deploy\.yml: "\(cat conf/php\.ini && echo x\) > ~/cnf/php\.ini\.new" names conf, which is not in the commit'
+for named in './conf/php.ini' '"$PWD/conf/php.ini"' '$(pwd)/conf/php.ini'; do
+  sed -i.bak "s#^  - .*#  - cat $named#" "$commands/deploy.yml"
+  out=$(run "$commands" stage branch main)
+  expect "a command that names $named without conf/: refused" "$out" 'names conf, which is not in the commit'
+done
+sed -i.bak 's#^  - .*#  - cd conf \&\& ls#' "$commands/deploy.yml"
+out=$(run "$commands" stage branch main)
+expect "a command that goes into conf without conf/: refused" "$out" '"cd conf && ls" names conf, which is not in the commit'
+sed -i.bak 's#^  - .*#  - conf=~/cnf; cat deploy/php.ini ~/conf/a /etc/x/conf/b myconf/c ../conf/d conf.d/e > $conf/php.ini#' "$commands/deploy.yml"
+out=$(run "$commands" stage branch main)
+expect "commands: deploy/, a variable conf, conf/ inside a path or above pass" "$out" '^== d@h: drupal'
+sed -i.bak 's#^  - .*#  - (cat conf/php.ini \&\& echo x) > ~/cnf/php.ini.new#' "$commands/deploy.yml"
+mkdir -p "$commands/conf"
+echo 'x = 1' >"$commands/conf/php.ini"
+out=$(run "$commands" stage branch main)
+expect "commands: conf/ passes where the commit has it" "$out" '^== d@h: drupal'
 
 # Ruby (YAML 1.1) would read 010 as 8, yq (YAML 1.2) as 10.
 if ! command -v yq >/dev/null 2>&1; then

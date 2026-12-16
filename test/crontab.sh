@@ -99,7 +99,7 @@ out=$(run_step "$jobs")
 check "jobs: the step lists them" "$(grep -v '^::' <<<"$out")" $'*/5 * * * * drush cron\n@hourly drush php:eval \'echo "a  b";\'\nThe crontab of '"$(id -un)"' is written.'
 check "jobs: the lines before stay" "$(head -n 6 "$CRONTAB_FILE")" "$before"
 check "jobs: start mark" "$(sed -n 7p "$CRONTAB_FILE")" \
-  '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each deploy overwrites these lines.'
+  '# BEGIN helga-agentur/drupal-deploy: ~/project, from deploy/crontab; each deploy overwrites these lines.'
 check "jobs: end mark last" "$(tail -n 1 "$CRONTAB_FILE")" '# END helga-agentur/drupal-deploy: ~/project'
 check "jobs: two lines between the marks" "$(sed -n '8,$p' "$CRONTAB_FILE" | grep -c '^[^#]')" 2
 check "jobs: one write" "$(writes)" 1
@@ -139,6 +139,40 @@ before=$(cat "$CRONTAB_FILE")
 out=$(run_step "")
 check "a mark inside a line is no mark: nothing to say" "$out" ""
 check "a mark inside a line is no mark: untouched" "$(cat "$CRONTAB_FILE")" "$before"
+
+# The marks of v0.2.0 name the action helga-agentur/deploy. A server that
+# went from v0.2.0 to a later version may hold such a block and a newer one
+# of the same checkout: both go, and another checkout's old block stays.
+v2_block() {
+  printf '%s\n' "# BEGIN helga-agentur/deploy: ~/$1, from conf/crontab; each release overwrites these lines." "$2" \
+    "# END helga-agentur/deploy: ~/$1"
+}
+{
+  echo 'SHELL=/bin/sh'
+  v2_block project '*/5 * * * * old-job'
+  v2_block project-preview '* * * * * preview-job'
+  printf '%s\n' '# BEGIN helga-agentur/drupal-deploy: ~/project, from conf/crontab; each deploy overwrites these lines.' \
+    '* * * * * newer-job' '# END helga-agentur/drupal-deploy: ~/project'
+} >"$CRONTAB_FILE"
+out=$(run_step "$jobs")
+check "v0.2.0 and later blocks: their jobs go" "$(grep -cE 'old-job|newer-job' "$CRONTAB_FILE" || true)" 0
+check "v0.2.0 and later blocks: the checkout's marks are the new block's two" \
+  "$(grep -cE '^# (BEGIN|END) helga-agentur/(drupal-)?deploy: ~/project(,|$)' "$CRONTAB_FILE")" 2
+check "v0.2.0 and later blocks: one new block" \
+  "$(grep -c '^# BEGIN helga-agentur/drupal-deploy: ~/project, from deploy/crontab; ' "$CRONTAB_FILE")" 1
+check "v0.2.0 and later blocks: another checkout's stay" "$(grep -c '^\* \* \* \* \* preview-job$' "$CRONTAB_FILE")" 1
+{
+  echo 'SHELL=/bin/sh'
+  v2_block project '*/5 * * * * old-job'
+  v2_block project-preview '* * * * * preview-job'
+} >"$CRONTAB_FILE"
+out=$(run_step "")
+check "a v0.2.0 block, no jobs any more: said" "$(grep -c 'has no jobs any more' <<<"$out")" 1
+check "a v0.2.0 block, no jobs any more: it goes, the rest stays" "$(cat "$CRONTAB_FILE")" \
+  "$(echo 'SHELL=/bin/sh'; v2_block project-preview '* * * * * preview-job')"
+printf '%s\n' '# BEGIN helga-agentur/deploy: ~/project, from conf/crontab' '* * * * * x' >"$CRONTAB_FILE"
+out=$(run_step "$jobs" || true)
+check "a v0.2.0 start mark without its end: refused" "$(grep -c 'without its end' <<<"$out")" 1
 
 rm -f "$CRONTAB_FILE"
 out=$(CRONTAB_BROKEN=1 run_step "$jobs" || true)

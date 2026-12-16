@@ -69,15 +69,17 @@ On each Drupal website, in the checkout in the website's home:
    Locale is on, `drush locale:check` and `drush locale:update` (a failure
    there is a warning: localize.drupal.org being down must not keep the site
    offline).
-5. Decoupled: writes the web root's `.htaccess` from `conf/routing.htaccess`
-   with the app's port, and links `cms` to the checkout's `web/`.
+5. Decoupled: writes the web root's `.htaccess` from `deploy/routing.htaccess`
+   with the app's port, and links `cms` to the checkout's `web/`. Its first
+   lines mark it as the deploy's, for this version and, in a rollback to
+   one of their tags, for v0.3.0 to v0.5.0.
 6. The links of `deploy.yml`, the theme build, the project's commands.
 7. Write protection again (also when a step fails; not after the stops of
    a first deploy before Drupal is installed, which leave the site folder
    writable for the settings and the installer until the next deploy),
    maintenance mode off
    (also when a failed deploy left it on), `drush cache:rebuild`, the
-   jobs of `conf/crontab` in the website's crontab (see
+   jobs of `deploy/crontab` in the website's crontab (see
    [Cron jobs](#cron-jobs)), old dumps removed.
 8. Checks what the deploy left: errors (also critical ones and alerts)
    that Drupal logged since it began (dblog), errors of the status report that it did not have before
@@ -235,7 +237,7 @@ does not name is refused, except at the top a key that starts with `x-`
 
 | Key | Default | Meaning |
 |---|---|---|
-| `decoupled` | `auto` | `auto`: decoupled when `<app_dir>/package.json` exists and the project is `helga-agentur/turbo-next` itself (name in `composer.json`) or requires it (`composer.lock`); app websites listed while this does not hold are refused. Or `true`, `false` (leaves the app websites out). A decoupled project needs `conf/routing.htaccess` with a proxy to `127.0.0.1:3000`. |
+| `decoupled` | `auto` | `auto`: decoupled when `<app_dir>/package.json` exists and the project is `helga-agentur/turbo-next` itself (name in `composer.json`) or requires it (`composer.lock`); app websites listed while this does not hold are refused. Or `true`, `false` (leaves the app websites out). A decoupled project needs `deploy/routing.htaccess` with a proxy to `127.0.0.1:3000`. |
 | `slack.channel` | none | Slack channel ID. Without it nothing is posted. The bot has to be a member of the channel. |
 | `slack.notify` | `[integration, production]` | Environments that report to Slack. |
 | `known_hosts` | required | Host keys of the servers, lines as `ssh-keyscan -t ed25519 <host>` prints them (a list, or a block of lines). Check them against a known source. |
@@ -262,9 +264,47 @@ are plain and relative: names of letters, digits, `.`, `_` and `-`, joined
 by `/`; no leading or trailing `/`, no `.` or `..` as a name. The environments `stage`,
 `integration` and `production` are the ones the example workflow knows.
 
+## Files for the servers
+
+What a project gives its servers besides the code (cron jobs, PHP's
+settings, the web root's routing) sits in the folder `deploy/` at the
+project's root, next to `deploy.yml`, one file for each program, named
+after it:
+
+| File | Read by | Content |
+|---|---|---|
+| `deploy/crontab` | the deploy | The cron jobs of the Drupal websites ([Cron jobs](#cron-jobs)) |
+| `deploy/routing.htaccess` | the deploy, decoupled | The web root's `.htaccess`: Drupal below `/cms`, the app everywhere else |
+| `deploy/php.ini` | the project: a link or a command in `deploy.yml`, DDEV | PHP's settings ([OpsOne](#opsone-managed-server)) |
+
+A program that needs several files gets a folder of its own, such as
+`deploy/nginx/`. What Drupal reads stays where Drupal reads it:
+`settings.php` (and a `settings.local.php` on the server) in
+`web/sites/default`, the configuration in `config/sync`.
+
+Up to v0.5.0 the folder was `conf/`. Move the files in the commit that
+changes the workflow to v0.6.0, not before: v0.5.0 would find no
+`conf/crontab` and take the cron jobs off the servers. Move each file
+(`mkdir -p deploy`, then `git mv conf/<file> deploy/<file>`; `git mv conf
+deploy` puts the folder inside an existing `deploy/`), and change the
+paths that name them: `commands` and `links` in `deploy.yml`, DDEV's
+`PHP_INI_SCAN_DIR`. Refused: a commit that still has `conf/crontab` or
+`conf/routing.htaccess` (except in a [rollback](#rollback) to a commit from
+before the move, which reads them there), a folder `deploy/conf/`, and a
+command that names `conf` (also `./conf/` or `$PWD/conf/`) when the commit
+has none.
+
+A link into the folder, such as `~/cnf/php.ini`, leads nowhere from the
+checkout until the links step of the deploy that moves it, and Composer
+and `drush deploy` run without the file. If it holds something they need,
+such as a PHP extension, commit a link `conf` to `deploy` (`ln -s deploy
+conf`) with the move, and remove it only when every website of every
+environment has deployed a commit that has it: integration and production
+deploy tags, and may skip commits.
+
 ## Cron jobs
 
-A project that has `conf/crontab` gets its jobs into the crontab of each
+A project that has `deploy/crontab` gets its jobs into the crontab of each
 Drupal website, written anew by every deploy:
 
 ```
@@ -296,8 +336,9 @@ nothing until a deploy finishes.
 The jobs stand between two marks that name the checkout, `# BEGIN
 helga-agentur/drupal-deploy: ~/<path>, …` and `# END
 helga-agentur/drupal-deploy: ~/<path>`; every other line of the crontab
-stays, such as the hoster's own lines. When the project removes its jobs,
-the next deploy removes the marked lines. A job that the crontab has
+stays, such as the hoster's own lines. The marks of v0.2.0, which name
+`helga-agentur/deploy`, count as well. When the project removes
+its jobs, the next deploy removes the marked lines. A job that the crontab has
 outside the marks (Drupal's cron set up by hand or by the hoster) runs in
 addition: remove it.
 
@@ -313,7 +354,11 @@ production and integration by default.
 The run uses the workflow file and the action of that tag: a tag from
 before the project's workflow had the `rollback` input cannot be rolled
 back to this way. [From a machine](#run-it-from-a-machine), with
-`DEPLOY_ROLLBACK=1`, any commit can.
+`DEPLOY_ROLLBACK=1`, any commit can; one from before the move to
+`deploy/` (v0.6.0) gets its files for the servers from `conf/`. Across that
+move a link into the folder, such as `~/cnf/php.ini`, leads nowhere until
+the rollback's links step: if Composer or `drush deploy` need the file,
+replace the link on each website with a copy of its file first.
 
 On each Drupal website, a rollback is a deploy: maintenance mode, a dump,
 the checkout, `composer install`, `drush deploy`. The database stays as it
@@ -371,18 +416,18 @@ What a turbo-next project needs there, measured on 2026-12-14:
   is the website's `WEBSITE_PORT`. Restart:
   `sudo /usr/bin/monit monitor nodejs-<website> >/dev/null 2>&1; sudo /usr/sbin/service nodejs-<website> restart`
   (what OpsOne's `nodejs-restart` alias runs).
-- PHP reads a linked `~/cnf/php.ini` (`links: { cnf/php.ini: conf/php.ini }`)
+- PHP reads a linked `~/cnf/php.ini` (`links: { cnf/php.ini: deploy/php.ini }`)
   only after a reload: add
   `sudo /usr/sbin/service php85-$(id -un) reload` to `commands` (the number
   is the website's PHP version). The command line's PHP, which runs
   Composer and Drush, reads the file too, through `PHP_INI_SCAN_DIR`.
 - The PHP extension `sodium` is installed but not loaded, and turbo-next
   needs it (`lcobucci/jwt`). DDEV's PHP has it built in, so the line cannot
-  go into a `conf/php.ini` that DDEV loads as well. Instead of the link,
+  go into a `deploy/php.ini` that DDEV loads as well. Instead of the link,
   write the file in `commands`, before the reload:
-  `(cat conf/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini`
+  `(cat deploy/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini`
   (it replaces OpsOne's template there, which holds comments only).
-  Written there, a changed `conf/php.ini` reaches Composer and
+  Written there, a changed `deploy/php.ini` reaches Composer and
   `drush deploy` one deploy later than a link would. Before the first
   deploy, add the line by hand, as `composer install` checks it before
   the commands run:

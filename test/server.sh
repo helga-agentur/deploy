@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks parts of server/common.sh and server/drupal.sh without a server:
 # the order of commits, the check of a dump, the records of the deploys and
-# the dump a rollback restores, the time limits, and the checks of changed
-# configuration and of the status report with a stand-in drush.
+# the dump a rollback restores, the time limits, the checks of changed
+# configuration and of the status report with a stand-in drush, and the
+# marks of the web root's .htaccess.
 # Run: bash test/server.sh
 
 set -euo pipefail
@@ -24,6 +25,18 @@ expect() {
     failed=$((failed + 1))
     echo "FAIL: $name: no line matches: $pattern"
     echo "$output" | sed 's/^/  | /'
+  fi
+}
+
+check() {
+  local name=$1 actual=$2 expected=$3
+  if [ "$actual" = "$expected" ]; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    echo "FAIL: $name"
+    echo "  expected: $expected"
+    echo "  actual:   $actual"
   fi
 }
 
@@ -256,6 +269,42 @@ expect "status: stop fails the deploy" "$out" "^::error::Drupal's status report 
 out=$(after $'Cron maintenance tasks\nTrusted Host Settings' 14 "DEPLOY_STATUS_REPORT=stop;")
 expect "status: no new error" "$out" "^Drupal's status report has no new errors\\.$"
 expect "status: nothing logged since" "$out" '^No errors were logged during the deploy\.$'
+
+# The web root's .htaccess counts as a deploy's when a line of it is a
+# mark of any version (each wrote it as the first line):
+# helga-agentur/deploy up to v0.2.0, conf/ up to v0.5.0.
+htaccess="$work/htaccess"
+for mark in \
+  "# Written by helga-agentur/deploy from conf/routing.htaccess with port 3000; changes are overwritten." \
+  "# Written by helga-agentur/drupal-deploy from conf/routing.htaccess with port 41387; changes are overwritten." \
+  "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess with port 3000; changes are overwritten."; do
+  printf '%s\n%s\n' "$mark" 'RewriteEngine on' >"$htaccess"
+  out=$(run 'routing_written "'"$htaccess"'"')
+  expect "routing mark: ${mark:12:50}… is a deploy's" "$out" '^exit 0$'
+done
+for foreign in \
+  "RewriteEngine on" \
+  "# Written by someone from deploy/routing.htaccess" \
+  "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess.bak" \
+  "  # Written by helga-agentur/drupal-deploy from deploy/routing.htaccess"; do
+  printf '%s\n' "$foreign" >"$htaccess"
+  out=$(run 'routing_written "'"$htaccess"'"')
+  expect "routing mark: \"$foreign\" is not a deploy's" "$out" '^exit 1$'
+done
+
+# What the routing step writes first: the mark, which this version knows,
+# and v0.5.0's, which v0.3.0 to v0.5.0 look for (grep -F) in a rollback to
+# one of their tags; in a rollback to a commit with conf/ the mark is
+# theirs already.
+out=$(run 'DEPLOY_APP_PORT=41387; routing_head >"'"$htaccess"'"; routing_written "'"$htaccess"'"')
+expect "routing head: a deploy's" "$out" '^exit 0$'
+check "routing head: the mark first" "$(head -n 1 "$htaccess")" \
+  "# Written by helga-agentur/drupal-deploy from deploy/routing.htaccess with port 41387; changes are overwritten."
+check "routing head: v0.5.0 accepts it" \
+  "$(grep -cF "# Written by helga-agentur/drupal-deploy from conf/routing.htaccess" "$htaccess")" 1
+out=$(run 'DEPLOY_APP_PORT=3000; DEPLOY_FILES=conf; routing_head >"'"$htaccess"'"')
+check "routing head, rollback to conf/: the old mark alone" "$(cat "$htaccess")" \
+  "# Written by helga-agentur/drupal-deploy from conf/routing.htaccess with port 3000; changes are overwritten."
 
 echo "$passed passed, $failed failed."
 [ "$failed" = 0 ]

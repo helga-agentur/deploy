@@ -5,12 +5,12 @@
 slack:
   channel: C0123456789
 
-# PHP's settings: conf/php.ini plus sodium, which turbo-next needs and
+# PHP's settings: deploy/php.ini plus sodium, which turbo-next needs and
 # OpsOne's PHP has installed but not loaded. Written, not linked: DDEV loads
-# conf/php.ini too and has sodium built in. PHP reads the file only after a
+# deploy/php.ini too and has sodium built in. PHP reads the file only after a
 # reload (85: the PHP version).
 commands:
-  - (cat conf/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini
+  - (cat deploy/php.ini && echo 'extension = sodium.so') > ~/cnf/php.ini.new && mv -f ~/cnf/php.ini.new ~/cnf/php.ini
   - sudo /usr/sbin/service php85-$(id -un) reload
 
 known_hosts:

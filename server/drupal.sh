@@ -460,6 +460,14 @@ cron_command() {
   printf 'bash -lc %s cron %s %s' "$(sh_quote "$script")" "$(sh_quote "$HOME/$DEPLOY_PATH")" "$(sh_quote "$1")"
 }
 
+# Whether the file $1 is a web root's .htaccess that a deploy wrote: a line
+# of it is a mark that names the action (helga-agentur/deploy up to v0.2.0)
+# and the routing file (in conf/ up to v0.5.0, and in a rollback to a commit
+# from before deploy/).
+routing_written() {
+  grep -qE '^# Written by helga-agentur/(drupal-)?deploy from (conf|deploy)/routing\.htaccess( |$)' "$1"
+}
+
 # Prints this user's crontab; nothing when there is none. Fails when it
 # cannot be read.
 read_crontab() {
@@ -473,36 +481,51 @@ read_crontab() {
   rm -f "$errors"
 }
 
-# Reads this user's crontab for the jobs of conf/crontab (DEPLOY_CRON, read
-# by bin/deploy). Sets $cron_current to the crontab, $cron_kept to it
+# Prints the first lines of the web root's .htaccess for the port of the app
+# (DEPLOY_APP_PORT): the mark, and outside a rollback to a commit with conf/
+# also v0.5.0's, which v0.3.0 to v0.5.0 look for on any line: a rollback to
+# one of their tags accepts the file then.
+routing_head() {
+  local files_dir=${DEPLOY_FILES:-deploy}
+  echo "# Written by helga-agentur/drupal-deploy from $files_dir/routing.htaccess with port $DEPLOY_APP_PORT; changes are overwritten."
+  if [ "$files_dir" != conf ]; then
+    echo "# For v0.3.0 to v0.5.0: # Written by helga-agentur/drupal-deploy from conf/routing.htaccess"
+  fi
+}
+
+# Reads this user's crontab for the jobs of deploy/crontab (DEPLOY_CRON,
+# read by bin/deploy; in conf/ in a commit from before v0.6.0). Sets $cron_current to the crontab, $cron_kept to it
 # without the lines between this checkout's marks, and $cron_work to 1 when
 # there is something to write: jobs, or marked lines to remove. A project
 # that never had jobs leaves the crontab untouched. Fails, with $1 at the
-# end of the message, when the jobs cannot be written.
+# end of the message, when the jobs cannot be written. The marks of v0.2.0
+# name the action helga-agentur/deploy: they count as well.
 cron_read() {
   local begin="# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH,"
   local end="# END helga-agentur/drupal-deploy: ~/$DEPLOY_PATH"
+  local old_begin="# BEGIN helga-agentur/deploy: ~/$DEPLOY_PATH,"
+  local old_end="# END helga-agentur/deploy: ~/$DEPLOY_PATH"
   cron_current="" cron_kept="" cron_work=0
   if [ -n "$DEPLOY_CRON" ]; then
-    command -v crontab >/dev/null 2>&1 || fail "conf/crontab has jobs, but this server has no crontab command. $1"
+    command -v crontab >/dev/null 2>&1 || fail "${DEPLOY_FILES:-deploy}/crontab has jobs, but this server has no crontab command. $1"
     cron_current=$(read_crontab) || fail "The crontab could not be read. $1"
   else
     command -v crontab >/dev/null 2>&1 || return 0
     cron_current=$(read_crontab 2>/dev/null) || return 0
   fi
   # A start mark without its end would take the lines after it along.
-  cron_kept=$(awk -v begin="$begin" -v end="$end" '
-    index($0, begin) == 1 { if (inside) { exit 2 } inside = 1; next }
-    inside && $0 == end { inside = 0; next }
+  cron_kept=$(awk -v begin="$begin" -v end="$end" -v old_begin="$old_begin" -v old_end="$old_end" '
+    index($0, begin) == 1 || index($0, old_begin) == 1 { if (inside) { exit 2 } inside = 1; next }
+    inside && ($0 == end || $0 == old_end) { inside = 0; next }
     !inside { print }
     END { if (inside) { exit 2 } }' <<<"$cron_current") ||
-    fail "The crontab has a line \"$begin …\" without its end \"$end\": put it in order with crontab -e. $1"
+    fail "The crontab has a start mark of ~/$DEPLOY_PATH (\"# BEGIN helga-agentur/…: ~/$DEPLOY_PATH, …\") without its end (\"# END helga-agentur/…: ~/$DEPLOY_PATH\"): put it in order with crontab -e. $1"
   if [ -n "$DEPLOY_CRON" ] || [ "$cron_kept" != "$cron_current" ]; then
     cron_work=1
   fi
 }
 
-# Writes the jobs of conf/crontab into this user's crontab, between two
+# Writes the jobs of deploy/crontab into this user's crontab, between two
 # marks of this checkout. The rest of the crontab stays as it is, such as a
 # SHELL line of the hoster and the jobs of another checkout. Without jobs,
 # the marked lines go.
@@ -514,7 +537,7 @@ cron_jobs() {
   step "Cron jobs"
   new=$cron_kept
   if [ -n "$DEPLOY_CRON" ]; then
-    new+="${new:+$'\n'}# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH, from conf/crontab; each deploy overwrites these lines."$'\n'
+    new+="${new:+$'\n'}# BEGIN helga-agentur/drupal-deploy: ~/$DEPLOY_PATH, from ${DEPLOY_FILES:-deploy}/crontab; each deploy overwrites these lines."$'\n'
     while IFS=$'\t' read -r schedule command; do
       [ -n "$schedule" ] || continue
       new+="$schedule $(cron_command "$command")"$'\n'
@@ -522,7 +545,7 @@ cron_jobs() {
     done <<<"$DEPLOY_CRON"
     new+="# END helga-agentur/drupal-deploy: ~/$DEPLOY_PATH"
   else
-    echo "conf/crontab has no jobs any more: its lines leave the crontab."
+    echo "${DEPLOY_FILES:-deploy}/crontab has no jobs any more: its lines leave the crontab."
   fi
   if [ "$new" = "$cron_current" ]; then
     echo "The crontab holds these jobs already."
@@ -628,7 +651,8 @@ main() {
   local docroot=$DEPLOY_DOCROOT
   local short=${DEPLOY_SHA:0:7}
   local installed=0 unfinished=0 adds_settings=0 restored=0
-  local routing_mark="# Written by helga-agentur/drupal-deploy from conf/routing.htaccess"
+  # The files for the servers: deploy/, or conf/ in a commit from before it.
+  local files_dir=${DEPLOY_FILES:-deploy}
   # For the checks after the deploy (drupal_baseline).
   local status_before="" status_known=0 log_mark=""
 
@@ -688,8 +712,8 @@ main() {
     fail "~/$DEPLOY_WEBROOT is no folder (a file, or a link that leads nowhere): make it a folder of its own (the routing to the app goes there). Nothing was changed."
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/.htaccess" ] &&
-    ! grep -qF "$routing_mark" "$HOME/$DEPLOY_WEBROOT/.htaccess"; then
-    fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a deploy: move it away (a password or other rules belong into conf/routing.htaccess or the hoster's settings). Nothing was changed."
+    ! routing_written "$HOME/$DEPLOY_WEBROOT/.htaccess"; then
+    fail "~/$DEPLOY_WEBROOT/.htaccess was not written by a deploy: move it away (a password or other rules belong into $files_dir/routing.htaccess or the hoster's settings). Nothing was changed."
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ] && [ -e "$HOME/$DEPLOY_WEBROOT/cms" ] && [ ! -L "$HOME/$DEPLOY_WEBROOT/cms" ]; then
     fail "~/$DEPLOY_WEBROOT/cms exists and is not a link: move it away. Nothing was changed."
@@ -869,16 +893,16 @@ main() {
   fi
   if [ "$DEPLOY_DECOUPLED" = 1 ]; then
     step "Routing to the app"
-    [ -f conf/routing.htaccess ] || fail "conf/routing.htaccess is missing."
+    [ -f "$files_dir/routing.htaccess" ] || fail "$files_dir/routing.htaccess is missing."
     [ -n "$DEPLOY_APP_PORT" ] || fail "deploy.yml names no port of the app."
     local webroot="$HOME/$DEPLOY_WEBROOT"
     mkdir -p "$webroot"
     {
-      echo "$routing_mark with port $DEPLOY_APP_PORT; changes are overwritten."
-      sed "s#127\.0\.0\.1:3000#127.0.0.1:$DEPLOY_APP_PORT#g" conf/routing.htaccess
+      routing_head
+      sed "s#127\.0\.0\.1:3000#127.0.0.1:$DEPLOY_APP_PORT#g" "$files_dir/routing.htaccess"
     } >"$webroot/.htaccess.new"
     grep -q "127\.0\.0\.1:$DEPLOY_APP_PORT" "$webroot/.htaccess.new" ||
-      fail "conf/routing.htaccess has no proxy to 127.0.0.1:3000 whose port could be set."
+      fail "$files_dir/routing.htaccess has no proxy to 127.0.0.1:3000 whose port could be set."
     mv -f "$webroot/.htaccess.new" "$webroot/.htaccess"
     ln -sfn "$dir/$docroot" "$webroot/cms"
     echo "~/$DEPLOY_WEBROOT/.htaccess sends everything outside /cms to port $DEPLOY_APP_PORT."
