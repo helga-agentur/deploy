@@ -51,7 +51,7 @@ jobs:
         with:
           persist-credentials: false
       # A tag can be moved: pin the release's commit for a fixed version.
-      - uses: helga-agentur/drupal-deploy@v0.8.2
+      - uses: helga-agentur/drupal-deploy@v0.8.3
         with:
           environment: ${{ github.event_name == 'push' && 'staging' || github.event_name == 'release' && 'integration' || inputs.environment }}
           ssh-key: ${{ secrets.PRIVATE_KEY_GHA }}
