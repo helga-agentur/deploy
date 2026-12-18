@@ -188,9 +188,9 @@ known_hosts: ["h ssh-ed25519 AAAA"]
 environments:
   integration:
     drupal:
-      - { host: h, user: site-integration, path: project, webroot: www, links: { etc/notes.txt: files/notes.txt } }
+      - { host: h, user: site-integration-backend, path: project, webroot: www, links: { etc/notes.txt: files/notes.txt } }
     app:
-      - { host: h, user: site-integration-node, port: 40001, entry: app.js, restart: "sudo service nodejs-x restart" }')
+      - { host: h, user: site-integration-frontend, port: 40001, entry: app.js, restart: "sudo service nodejs-x restart" }')
 mkdir -p "$decoupled/nextjs"
 echo '{"scripts": {"build": "next build"}}' >"$decoupled/nextjs/package.json"
 echo '{}' >"$decoupled/nextjs/package-lock.json"
@@ -198,8 +198,8 @@ lock_for "$decoupled" '{"name": "helga-agentur/turbo-next", "version": "1.0.0", 
 
 out=$(run "$decoupled" integration tag v0.1.0-beta.2)
 expect "decoupled: found" "$out" '^Decoupled: yes, app in nextjs/\.$'
-expect "decoupled: Drupal first" "$out" '== site-integration@h: drupal'
-expect "decoupled: app website" "$out" '== site-integration-node@h: app'
+expect "decoupled: Drupal first" "$out" '== site-integration-backend@h: drupal'
+expect "decoupled: app website" "$out" '== site-integration-frontend@h: app'
 expect "decoupled: port to Drupal" "$out" '^export DEPLOY_APP_PORT=40001$'
 expect "decoupled: links" "$out" "DEPLOY_LINKS=\\$'etc/notes.txt\\\\tfiles/notes.txt'"
 expect "decoupled: restart" "$out" "^export DEPLOY_APP_RESTART=sudo\\\\ service\\\\ nodejs-x\\\\ restart$"

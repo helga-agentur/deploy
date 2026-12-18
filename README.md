@@ -554,6 +554,13 @@ What a turbo-next project needs there, measured on 2026-12-14 and
   value only; a wrong value in the Custom JSON shows in the site.
 - Two websites per environment: one of type PHP or Drupal with the domain
   (`webroot: www` is its web root), one of type Node.js.
+- A new website's name: `<project>-<environment>-backend` for Drupal's and
+  `<project>-<environment>-frontend` for the app's, or
+  `<project>-<environment>` where a project has one website per
+  environment; the environment is `production`, `staging` or
+  `integration`, the project at most 11 characters long. Ops One allows
+  32 and cannot rename a website, so existing websites keep their names:
+  the deploy takes each from `user`.
 - The Node.js website's daemon runs `~/app.js`: `entry: app.js`. The port
   is the website's `WEBSITE_PORT`. Restart:
   `sudo /usr/bin/monit monitor nodejs-<website> >/dev/null 2>&1; sudo /usr/sbin/service nodejs-<website> restart`

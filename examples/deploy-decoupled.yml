@@ -1,5 +1,6 @@
 # deploy.yml of a decoupled project with turbo-next: per environment one
-# website for Drupal (it has the domain) and one for the app, as on Ops One
+# website for Drupal (it has the domain), <project>-<environment>-backend,
+# and one for the app, <project>-<environment>-frontend, as on Ops One
 # Managed Server. Read by helga-agentur/drupal-deploy.
 
 slack:
@@ -18,42 +19,42 @@ environments:
   staging:
     drupal:
       - host: server.example.com
-        user: example-staging
+        user: example-staging-backend
         path: project          # the checkout, in the website's home
         webroot: www           # gets the routing .htaccess and the link cms
         url: https://staging.example.com
         checks: [/cms/user/login]  # the url reaches the app; Drupal is below /cms
     app:
       - host: server.example.com
-        user: example-staging-node
+        user: example-staging-frontend
         port: 40001            # the app website's port; the routing proxies to it
         entry: app.js          # the file the website's Node.js daemon starts
-        restart: sudo /usr/bin/monit monitor nodejs-example-staging-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-staging-node restart
+        restart: sudo /usr/bin/monit monitor nodejs-example-staging-frontend >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-staging-frontend restart
   integration:
     drupal:
       - host: server.example.com
-        user: example-integration
+        user: example-integration-backend
         path: project
         webroot: www
         url: https://integration.example.com
         checks: [/cms/user/login]  # the url reaches the app; Drupal is below /cms
     app:
       - host: server.example.com
-        user: example-integration-node
+        user: example-integration-frontend
         port: 40002
         entry: app.js
-        restart: sudo /usr/bin/monit monitor nodejs-example-integration-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-integration-node restart
+        restart: sudo /usr/bin/monit monitor nodejs-example-integration-frontend >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-integration-frontend restart
   production:
     drupal:
       - host: server.example.com
-        user: example-production
+        user: example-production-backend
         path: project
         webroot: www
         url: https://www.example.com
         checks: [/cms/user/login]  # the url reaches the app; Drupal is below /cms
     app:
       - host: server.example.com
-        user: example-production-node
+        user: example-production-frontend
         port: 40003
         entry: app.js
-        restart: sudo /usr/bin/monit monitor nodejs-example-production-node >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-production-node restart
+        restart: sudo /usr/bin/monit monitor nodejs-example-production-frontend >/dev/null 2>&1; sudo /usr/sbin/service nodejs-example-production-frontend restart
