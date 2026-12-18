@@ -555,16 +555,16 @@ check_environment() {
   local value=""
   value=$(printenv DRUPAL_ENVIRONMENT) || true
   if [ -z "$value" ]; then
-    fail "DRUPAL_ENVIRONMENT is missing in the login shell of $(id -un), which Drush and the cron jobs run in, and Drupal picks its settings by it: set it to $DEPLOY_ENVIRONMENT in the website's environment, where the web server's PHP and the login shell see it (on OpsOne: see the README's section on OpsOne). Nothing was changed."
+    fail "DRUPAL_ENVIRONMENT is missing in the login shell of $(id -un), which Drush and the cron jobs run in, and Drupal picks its settings by it: set it to $DEPLOY_ENVIRONMENT in the website's environment, where the web server's PHP and the login shell see it (on Ops One: see the README's section on Ops One). Nothing was changed."
   elif [ "$value" != "$DEPLOY_ENVIRONMENT" ]; then
     fail "DRUPAL_ENVIRONMENT is \"$value\" for $(id -un), but the deploy goes to $DEPLOY_ENVIRONMENT: is the website in the right environment of deploy.yml? Nothing was changed."
   fi
 }
 
-# On OpsOne's Managed Server the deploy writes ~/cnf/waf.conf from
+# On Ops One's Managed Server the deploy writes ~/cnf/waf.conf from
 # deploy/modsecurity/waf.conf and ~/cnf/php.ini from deploy/php/php.ini,
 # each with a first line that marks it as the deploy's. PHP reads every *.ini in ~/cnf
-# (PHP_INI_SCAN_DIR), the website's PHP after a reload; OpsOne's waf-apply
+# (PHP_INI_SCAN_DIR), the website's PHP after a reload; Ops One's waf-apply
 # tests Apache's whole configuration with the firewall's rules before it
 # applies them.
 cnf_mark_php="; Written by helga-agentur/drupal-deploy from deploy/php/php.ini and composer.lock: the next deploy replaces it."
@@ -596,7 +596,7 @@ cnf_written() {
   [[ $first == [\;#]" Written by helga-agentur/drupal-deploy "* ]]
 }
 
-# Whether the website's PHP reads ~/cnf, as on OpsOne.
+# Whether the website's PHP reads ~/cnf, as on Ops One.
 php_reads_cnf() {
   local scan=":${PHP_INI_SCAN_DIR:-}:"
   [[ $scan == *":$HOME/cnf:"* || $scan == *":$HOME/cnf/:"* ]]
@@ -610,7 +610,7 @@ write_php_ini() {
     echo "$cnf_mark_php"
     git show "$DEPLOY_SHA:$(cnf_source php.ini)" 2>/dev/null || true
     if [ -n "$2" ]; then
-      printf '\n; What composer.lock requires and OpsOne has installed but does not load:\n'
+      printf '\n; What composer.lock requires and Ops One has installed but does not load:\n'
       for extension in $2; do
         echo "extension = $extension.so"
       done
@@ -687,7 +687,7 @@ platform_reqs() {
 
 # The extensions that the composer check-platform-reqs output $1 names as
 # missing and that PHP (with the PHP_INI_SCAN_DIR $2) has in its folder of
-# extensions: OpsOne installs more than it loads.
+# extensions: Ops One installs more than it loads.
 loadable_extensions() {
   local dir extension
   dir=$(PHP_INI_SCAN_DIR=$2 php -r 'echo ini_get("extension_dir");' 2>/dev/null) || return 0
@@ -700,7 +700,7 @@ loadable_extensions() {
 }
 
 # Settles the ~/cnf/php.ini of the commit, at ~/.deploy/php.ini.next: the
-# extensions in it are what composer.lock requires and OpsOne has installed
+# extensions in it are what composer.lock requires and Ops One has installed
 # but does not load (DEPLOY_PHP_EXTENSIONS). Stops when PHP does not start
 # cleanly with it or does not meet composer.lock (the PHP as it is, where it
 # does not read ~/cnf). DEPLOY_PHP_INI=1: the deploy writes ~/cnf/php.ini,
@@ -715,7 +715,7 @@ settle_php() {
     scan=$DEPLOY_PHP_SCAN
     php_starts "$scan"
   elif git cat-file -e "$DEPLOY_SHA:$(cnf_source php.ini)" 2>/dev/null; then
-    fail "$(cnf_source php.ini) goes to ~/cnf/php.ini, which PHP here does not read (PHP_INI_SCAN_DIR): the deploy supports websites of OpsOne's Managed Server only. Nothing was changed."
+    fail "$(cnf_source php.ini) goes to ~/cnf/php.ini, which PHP here does not read (PHP_INI_SCAN_DIR): the deploy supports websites of Ops One's Managed Server only. Nothing was changed."
   fi
   output=$(platform_reqs "$scan") || code=$?
   if [ "$code" != 0 ] && [ -n "$scan" ]; then
@@ -826,7 +826,7 @@ check_server_files() {
   local name refused duplicates
   for name in $(cnf_files); do
     if [ ! -d "$HOME/cnf" ] || [ ! -w "$HOME/cnf" ]; then
-      fail "The deploy writes ~/cnf/$name for $short ($(cnf_origin "$name")), and this website lacks ~/cnf or cannot write it: the deploy supports websites of OpsOne's Managed Server only. Nothing was changed."
+      fail "The deploy writes ~/cnf/$name for $short ($(cnf_origin "$name")), and this website lacks ~/cnf or cannot write it: the deploy supports websites of Ops One's Managed Server only. Nothing was changed."
     fi
     if [ "$name" = waf.conf ]; then
       cnf_content waf.conf "$HOME/.deploy/waf.conf.next"
@@ -842,14 +842,14 @@ check_server_files() {
       fi
     fi
     if [ "$name" = php.ini ] && [ -z "${PHP_VERSION:-}" ]; then
-      fail "PHP_VERSION, by which OpsOne names the website's PHP, is missing in the login shell: the deploy needs it to reload PHP after ~/cnf/php.ini. Nothing was changed."
+      fail "PHP_VERSION, by which Ops One names the website's PHP, is missing in the login shell: the deploy needs it to reload PHP after ~/cnf/php.ini. Nothing was changed."
     fi
     # shellcheck disable=SC2046  # the command's words
     sudo -n -l $(apply_command "$name") >/dev/null 2>&1 ||
-      fail "The website's user may not run \"sudo $(apply_command "$name")\", which applies ~/cnf/$name on OpsOne. Nothing was changed."
+      fail "The website's user may not run \"sudo $(apply_command "$name")\", which applies ~/cnf/$name on Ops One. Nothing was changed."
   done
   if [ -n "$DEPLOY_PHP_EXTENSIONS" ]; then
-    echo "~/cnf/php.ini loads what composer.lock requires and OpsOne has installed but does not load: $DEPLOY_PHP_EXTENSIONS."
+    echo "~/cnf/php.ini loads what composer.lock requires and Ops One has installed but does not load: $DEPLOY_PHP_EXTENSIONS."
   fi
 }
 
@@ -1426,13 +1426,13 @@ main() {
         fi
         tables=$(database_tables)
         if [ "$tables" != 0 ]; then
-          fail "The database holds ${tables:-an unknown number of} tables, but no Drupal site that starts here. Install only into an empty database (drush site:install drops every table in it): check the database that settings.php reads (on OpsOne the website's DB_* variables)."
+          fail "The database holds ${tables:-an unknown number of} tables, but no Drupal site that starts here. Install only into an empty database (drush site:install drops every table in it): check the database that settings.php reads (on Ops One the website's DB_* variables)."
         fi
       fi
       if [ "$tables" = 0 ]; then
         fail "Drupal is not installed in this environment yet, and its database is empty. Install it once (see the README of helga-agentur/drupal-deploy), then run the deploy again."
       fi
-      fail "Drush reaches no database here. A new site: give settings.php its database (on OpsOne the website's DB_* variables) and run the deploy again; it tells whether the database is empty and Drupal can be installed (see the README of helga-agentur/drupal-deploy). An installed one: check its database."
+      fail "Drush reaches no database here. A new site: give settings.php its database (on Ops One the website's DB_* variables) and run the deploy again; it tells whether the database is empty and Drupal can be installed (see the README of helga-agentur/drupal-deploy). An installed one: check its database."
     else
       fail "Drupal does not start or cannot reach its database after composer install; run drush status on the server."
     fi

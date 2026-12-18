@@ -33,13 +33,13 @@ Before any website changes, each Drupal website says what runs there (see
   on a branch beside it): its code would meet a database that newer update
   hooks may have changed (`older_code`; a [rollback](#rollback) goes on);
 - its PHP or a PHP extension, with the `~/cnf/php.ini` that the deploy
-  writes on OpsOne, does not meet what `composer.lock` requires
+  writes on Ops One, does not meet what `composer.lock` requires
   (`composer check-platform-reqs`);
-- a file for OpsOne's `~/cnf` would not apply: PHP does not start cleanly
+- a file for Ops One's `~/cnf` would not apply: PHP does not start cleanly
   with that `php.ini` or would lose an extension it loads by hand,
   `waf-apply` would refuse a line of `deploy/modsecurity/waf.conf`, two of
   its rules share an id, or the website's user may not run the command that
-  applies a file ([OpsOne](#opsone-managed-server));
+  applies a file ([Ops One](#ops-one-managed-server));
 - a services file of the environment does not parse as Drupal reads it,
   with the Symfony YAML of the code that runs there (a new checkout has
   none yet, and is not checked; [Files for
@@ -68,12 +68,12 @@ On each Drupal website, in the checkout in the website's home:
    database answers; Drush itself does not run (a new PHP version, a broken
    `vendor/`). The commit may hold the
    fix; if Drupal still does not start then, the deploy stops there.
-2. On OpsOne's Managed Server: writes `~/cnf/waf.conf` from
+2. On Ops One's Managed Server: writes `~/cnf/waf.conf` from
    `deploy/modsecurity/waf.conf` and applies it with `waf-apply` (on every
    deploy: it applies nothing when its rules run already), then
    `~/cnf/php.ini` from `deploy/php/php.ini` and the extensions that
    `composer.lock` requires, and
-   reloads the website's PHP when that file changed ([OpsOne](#opsone-managed-server)).
+   reloads the website's PHP when that file changed ([Ops One](#ops-one-managed-server)).
    A file that does not apply is put back, and the deploy stops there.
 3. Maintenance mode on (production by default), then a database dump
    (`drush sql:dump --gzip`) into `~/db-dumps`, readable by the website's
@@ -195,12 +195,12 @@ deploys off one website.
 4. On each website: the public SSH key in `~/.ssh/authorized_keys`, and the
    website's environment variables, where the web server's PHP and the
    login shell that a deploy, Drush and the cron jobs run in all see them
-   (on OpsOne the website's Custom JSON, see
-   [OpsOne](#opsone-managed-server)). They hold secrets only, with one
+   (on Ops One the website's Custom JSON, see
+   [Ops One](#ops-one-managed-server)). They hold secrets only, with one
    more on a Drupal website: `DRUPAL_ENVIRONMENT`, the environment's name
    in `deploy.yml` (such as `staging` or `production`), by which Drupal
    picks its settings. The secrets are what the project reads: the database
-   where the hoster does not give it (OpsOne gives `DB_HOST`, `DB_NAME`,
+   where the hoster does not give it (Ops One gives `DB_HOST`, `DB_NAME`,
    `DB_USERNAME`, `DB_PASSWORD`), the hash salt, the keys of other
    services. No `settings.local.php` or other file of settings is kept on
    a server by hand. A
@@ -314,8 +314,8 @@ file keeps the name it has where it goes, or says what it is:
 |---|---|---|
 | `deploy/apache-decoupled/routing.htaccess` | The `.htaccess` of the web root in front of Drupal and the app, in a decoupled project | Drupal below `/cms`, the app everywhere else |
 | `deploy/cron/crontab` | The crontab of each Drupal website | The cron jobs ([Cron jobs](#cron-jobs)) |
-| `deploy/modsecurity/waf.conf` | `~/cnf/waf.conf` on OpsOne | The firewall's rules: OpsOne's recommended ones and the project's, such as turbo-next's for JSON:API ([OpsOne](#opsone-managed-server)) |
-| `deploy/php/php.ini` | `~/cnf/php.ini` on OpsOne; DDEV reads it as well | PHP's settings, the same in every environment ([OpsOne](#opsone-managed-server)) |
+| `deploy/modsecurity/waf.conf` | `~/cnf/waf.conf` on Ops One | The firewall's rules: Ops One's recommended ones and the project's, such as turbo-next's for JSON:API ([Ops One](#ops-one-managed-server)) |
+| `deploy/php/php.ini` | `~/cnf/php.ini` on Ops One; DDEV reads it as well | PHP's settings, the same in every environment ([Ops One](#ops-one-managed-server)) |
 
 A project has only the files it needs. Another file in `deploy/` stops the
 deploy before it connects anywhere, as it would do nothing, and so does a
@@ -526,8 +526,8 @@ In `~/.deploy` of each website's user, per checkout (named after its
 - `<path>.config-status`: the configuration that still differed from the
   export after the last deploy, for the next one's check.
 
-On OpsOne, `~/.deploy/cnf/` keeps a copy of each `php.ini` and `waf.conf`
-that a deploy replaced in `~/cnf` without the deploy's mark (OpsOne's
+On Ops One, `~/.deploy/cnf/` keeps a copy of each `php.ini` and `waf.conf`
+that a deploy replaced in `~/cnf` without the deploy's mark (Ops One's
 own, or one changed by hand), named with the time
 (`php.ini.20261216T093000Z`); `~/.deploy/php.ini.applied` is the
 `~/cnf/php.ini` of the last reload of PHP.
@@ -535,16 +535,16 @@ own, or one changed by hand), named with the time
 Each app release holds a `.deploy-revision` with the commit and ref it was
 built from and when.
 
-## OpsOne Managed Server
+## Ops One Managed Server
 
 What a turbo-next project needs there, measured on 2026-12-14 and
 2026-12-16:
 
 - A website's environment variables go into its Custom JSON:
-  `{"envvar": {"DRUPAL_ENVIRONMENT": "staging", "…": "…"}}`. OpsOne gives
+  `{"envvar": {"DRUPAL_ENVIRONMENT": "staging", "…": "…"}}`. Ops One gives
   its own (`DB_*`, `WEBSITE_*`) to PHP through Apache, and exports them
   in `~/.zshenv`, which the login shell of a deploy and the cron jobs
-  read (`~/.bash_profile` loads it). OpsOne documents Custom JSON values
+  read (`~/.bash_profile` loads it). Ops One documents Custom JSON values
   for PHP only, and the deploy checks before any change that the shell
   exports `DRUPAL_ENVIRONMENT`. Should it say the shell lacks it, export
   it and the other values that Drush and the cron jobs need in
@@ -557,7 +557,7 @@ What a turbo-next project needs there, measured on 2026-12-14 and
 - The Node.js website's daemon runs `~/app.js`: `entry: app.js`. The port
   is the website's `WEBSITE_PORT`. Restart:
   `sudo /usr/bin/monit monitor nodejs-<website> >/dev/null 2>&1; sudo /usr/sbin/service nodejs-<website> restart`
-  (what OpsOne's `nodejs-restart` alias runs).
+  (what Ops One's `nodejs-restart` alias runs).
 - The deploy writes `~/cnf/php.ini` and `~/cnf/waf.conf` from the commit,
   each with a first line that marks it as the deploy's, and applies them
   before maintenance mode and the dump (step 2 of [What a deploy
@@ -565,7 +565,7 @@ What a turbo-next project needs there, measured on 2026-12-14 and
   the project only: the next deploy replaces them. Where the commit
   brings `deploy/php/php.ini` or a file for `~/cnf`, a website without `~/cnf`,
   or whose PHP does not read it, stops the deploy before any change: the
-  deploy supports OpsOne's Managed Server only. Both apply before the new
+  deploy supports Ops One's Managed Server only. Both apply before the new
   code: an extension that the new commit no longer requires is gone while
   the old code runs in maintenance mode.
 - PHP reads every `*.ini` in `~/cnf` (`PHP_INI_SCAN_DIR`): the command
@@ -574,7 +574,7 @@ What a turbo-next project needs there, measured on 2026-12-14 and
   (`php-reload`), which the deploy runs when `~/cnf/php.ini` changed or
   no deploy saw it applied. That file holds `deploy/php/php.ini`, and below it
   a line `extension = <name>.so` for each extension that `composer.lock`
-  requires and OpsOne has installed but does not load (on 2026-12-16:
+  requires and Ops One has installed but does not load (on 2026-12-16:
   imagick, ldap, redis, smbclient, sodium, ssh2 and xsl). turbo-next
   needs sodium (`lcobucci/jwt`). DDEV's PHP has these built in or loaded
   (sodium, redis, imagick, ldap, xsl) and warns at each start about a
@@ -592,14 +592,14 @@ What a turbo-next project needs there, measured on 2026-12-14 and
   inside quotes become one, and a word with `*` may turn into file names,
   so keep a job's command simple or put it into a script. A website of an
   application type such as Drupal comes with cron jobs of its own,
-  according to OpsOne's documentation: remove the one for Drupal's cron
+  according to Ops One's documentation: remove the one for Drupal's cron
   with `crontab -e`, or it runs twice.
 - A website of type PHP has no Node.js: a theme build there needs `"nvm": true`
   in the website's Custom JSON.
 - The firewall (ModSecurity with the OWASP Core Rule Set) answers the
   app's JSON:API requests (`application/vnd.api+json`) and the form's file
   upload (`application/octet-stream`) with 403. `deploy/modsecurity/waf.conf` holds a
-  website's rules whole: OpsOne's recommended ones, which a new website's
+  website's rules whole: Ops One's recommended ones, which a new website's
   `~/cnf/waf.conf` holds (copy them into the project once), and
   turbo-next's `examples/modsecurity-jsonapi.conf`, which lets those
   requests through. A project without the file keeps each website's own.
@@ -674,8 +674,8 @@ deploy workflows (`release-*.yml`, `deploy-ssh.yml`, `slack-notify.yml`,
   where it has them). After it, remove the other files of the site folder
   that were written by hand (`chmod u+w web/sites/default` first; the next
   deploy protects the folder again).
-- On OpsOne, settings in `~/cnf/php.ini` and rules in `~/cnf/waf.conf`:
-  into `deploy/php/php.ini` and `deploy/modsecurity/waf.conf` (OpsOne's
+- On Ops One, settings in `~/cnf/php.ini` and rules in `~/cnf/waf.conf`:
+  into `deploy/php/php.ini` and `deploy/modsecurity/waf.conf` (Ops One's
   recommended rules too). The first deploy with them replaces both files and keeps a copy of
   the old ones in `~/.deploy/cnf/`. A link of `~/cnf/php.ini` into the
   checkout goes as well, and so does its line in `links`.
@@ -704,7 +704,7 @@ order of commits, the check of a dump, the records and the dump a rollback
 restores, the time limits, the checks of changed configuration and of
 the status report, with a stand-in Drush, the check of the services files
 with Symfony's YAML parser where Composer can fetch it, and the files for
-OpsOne's `~/cnf`, with stand-ins for PHP, Composer and sudo.
+Ops One's `~/cnf`, with stand-ins for PHP, Composer and sudo.
 
 ## License
 

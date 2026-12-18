@@ -280,7 +280,7 @@ check_website() {
       if overlaps "$link" "$own_path" || { [ "$decoupled" = 1 ] && overlaps "$link" "$own_webroot"; }; then
         fail "links of $user@$host in $config_file: $link would replace the checkout or the web root."
       fi
-      # The deploy writes these from deploy/ and applies them on OpsOne.
+      # The deploy writes these from deploy/ and applies them on Ops One.
       case $link in
         cnf | cnf/php.ini | cnf/waf.conf)
           fail "links of $user@$host in $config_file: the deploy writes ~/cnf/php.ini and ~/cnf/waf.conf from deploy/php/php.ini and deploy/modsecurity/waf.conf: remove the link $link." ;;

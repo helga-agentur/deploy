@@ -1,13 +1,13 @@
 # deploy.yml of a decoupled project with turbo-next: per environment one
-# website for Drupal (it has the domain) and one for the app, as on OpsOne
+# website for Drupal (it has the domain) and one for the app, as on Ops One
 # Managed Server. Read by helga-agentur/drupal-deploy.
 
 slack:
   channel: C0123456789
 
 # deploy/apache-decoupled/routing.htaccess becomes the .htaccess of each
-# Drupal website's webroot. On OpsOne, the deploy writes deploy/php/php.ini
-# and deploy/modsecurity/waf.conf (OpsOne's recommended firewall rules and
+# Drupal website's webroot. On Ops One, the deploy writes deploy/php/php.ini
+# and deploy/modsecurity/waf.conf (Ops One's recommended firewall rules and
 # turbo-next's for JSON:API and the form's file upload) into each Drupal
 # website's ~/cnf and applies them.
 

@@ -4,7 +4,7 @@
 # the dump a rollback restores, the time limits, the checks of changed
 # configuration and of the status report with a stand-in drush, the
 # environment's name, the mark of the web root's .htaccess, the files of
-# deploy/ that OpsOne's ~/cnf takes, the write protection of the site
+# deploy/ that Ops One's ~/cnf takes, the write protection of the site
 # folders, the check of the services files and the removal of the copies
 # that Composer's scaffold no longer maps.
 # Run: bash test/server.sh
@@ -305,7 +305,7 @@ expect "routing mark: not on the first line" "$out" '^exit 1$'
 out=$(run 'routing_written "'"$htaccess"'"')
 expect "routing mark: an empty file is not the deploy's" "$out" '^exit 1$'
 
-# The files that the deploy writes into OpsOne's ~/cnf. Stand-ins: php
+# The files that the deploy writes into Ops One's ~/cnf. Stand-ins: php
 # complains about a line "broken" in a php.ini it scans and has the
 # extensions folder $EXT_DIR; composer says each extension in $REQUIRE is
 # missing unless a php.ini it scans loads it; sudo logs each call, and
@@ -415,19 +415,19 @@ mkdir -p "$HOME/cnf"
 out=$(SCAN="" cnf "$no_files" 'settle_php; echo "ini=$DEPLOY_PHP_INI"')
 expect "php: where PHP does not read ~/cnf, a commit without deploy/php/php.ini passes" "$out" '^ini=0$'
 out=$(SCAN="" cnf "$with_files" settle_php)
-expect "php: where PHP does not read ~/cnf, deploy/php/php.ini stops" "$out" "which PHP here does not read \(PHP_INI_SCAN_DIR\): the deploy supports websites of OpsOne's Managed Server only"
+expect "php: where PHP does not read ~/cnf, deploy/php/php.ini stops" "$out" "which PHP here does not read \(PHP_INI_SCAN_DIR\): the deploy supports websites of Ops One's Managed Server only"
 out=$(SCAN="" REQUIRE=sodium cnf "$no_files" settle_php)
 expect "php: where PHP does not read ~/cnf, a missing extension stops" "$out" 'does not meet what [0-9a-f]{7} requires'
 out=$(cnf "$no_files" 'echo x >"$HOME/.deploy/x"; next_scan_dir "$HOME/.deploy/x"; echo "$DEPLOY_PHP_SCAN"')
 expect "php: the PHP of the deploy reads its folder in place of ~/cnf" "$out" "^:$work/etc-php/:$HOME/\.deploy/php-ini$"
 out=$(REQUIRE=sodium cnf "$with_files" 'settle_php; echo "ini=$DEPLOY_PHP_INI extensions=$DEPLOY_PHP_EXTENSIONS"; cat "$HOME/.deploy/php.ini.next"')
-expect "php: an extension that OpsOne has but does not load is loaded" "$out" '^ini=1 extensions=sodium$'
+expect "php: an extension that Ops One has but does not load is loaded" "$out" '^ini=1 extensions=sodium$'
 expect "php: the file starts with the mark" "$out" '^; Written by helga-agentur/drupal-deploy from deploy/php/php\.ini and composer\.lock'
 expect "php: the file has deploy/php/php.ini" "$out" '^memory_limit = 512M$'
 expect "php: the file loads the extension" "$out" '^extension = sodium\.so$'
 expect_not "php: the folder for the check is gone" "$(ls -A "$HOME/.deploy")" '^php-ini$'
 out=$(REQUIRE="sodium ldap" cnf "$with_files" settle_php)
-expect "php: an extension OpsOne lacks stops" "$out" 'ext-ldap +n/a'
+expect "php: an extension Ops One lacks stops" "$out" 'ext-ldap +n/a'
 expect "php: and says what the commit requires" "$out" 'does not meet what [0-9a-f]{7} requires'
 expect_not "php: the extension that loads is not listed" "$out" 'ext-sodium'
 out=$(cnf "$broken_ini" settle_php)
@@ -456,18 +456,18 @@ expect "waf: a rule over two lines is taken" "$out" '^exit 0$'
 expect "cnf: the checks ask sudo for waf-apply" "$(cat "$SUDO_LOG")" '^sudo -n -l /usr/local/vzscripts/waf-apply$'
 expect "cnf: and for the reload of the website's PHP" "$(cat "$SUDO_LOG")" "^sudo -n -l /usr/sbin/service php85-$(id -un) reload$"
 out=$(SUDO_DENY=1 cnf "$with_files" 'settle_php; check_server_files')
-expect "cnf: no right to apply stops" "$out" 'may not run "sudo /usr/local/vzscripts/waf-apply", which applies ~/cnf/waf\.conf on OpsOne'
+expect "cnf: no right to apply stops" "$out" 'may not run "sudo /usr/local/vzscripts/waf-apply", which applies ~/cnf/waf\.conf on Ops One'
 out=$(cnf "$with_files" 'settle_php; unset PHP_VERSION; check_server_files')
-expect "cnf: no PHP_VERSION stops" "$out" "PHP_VERSION, by which OpsOne names the website's PHP, is missing"
+expect "cnf: no PHP_VERSION stops" "$out" "PHP_VERSION, by which Ops One names the website's PHP, is missing"
 out=$(REQUIRE=sodium cnf "$with_files" 'settle_php; check_server_files')
-expect "cnf: the checks name the extensions the deploy loads" "$out" 'OpsOne has installed but does not load: sodium\.$'
+expect "cnf: the checks name the extensions the deploy loads" "$out" 'Ops One has installed but does not load: sodium\.$'
 rm -f "$HOME/cnf/php.ini" "$HOME/cnf/waf.conf"
 out=$(cnf "$no_files" 'settle_php; check_server_files')
 expect "cnf: a commit without the files passes" "$out" '^exit 0$'
 expect "cnf: a commit without the files asks nothing" "$(cat "$SUDO_LOG")" '^$'
 rm -rf "$HOME/cnf"
 out=$(cnf "$with_files" 'settle_php; check_server_files')
-expect "cnf: no ~/cnf stops" "$out" "The deploy writes ~/cnf/waf\.conf for [0-9a-f]{7} \(from deploy/modsecurity/waf\.conf\), and this website lacks ~/cnf or cannot write it: the deploy supports websites of OpsOne's Managed Server only"
+expect "cnf: no ~/cnf stops" "$out" "The deploy writes ~/cnf/waf\.conf for [0-9a-f]{7} \(from deploy/modsecurity/waf\.conf\), and this website lacks ~/cnf or cannot write it: the deploy supports websites of Ops One's Managed Server only"
 mkdir -p "$HOME/cnf"
 
 printf 'old rules\n' >"$HOME/cnf/waf.conf"
